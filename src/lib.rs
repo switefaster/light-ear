@@ -1,6 +1,7 @@
 pub mod backend;
 pub mod bilibili;
 mod buffer_state;
+mod buffered_audio;
 mod connection_state;
 pub mod core;
 pub mod desktop_log;

@@ -146,12 +146,16 @@ enum FinishedPlaybackRole {
 
 #[derive(Clone, Default)]
 struct LocalMediaResolver {
+    #[cfg(test)]
+    test_view_url: Option<String>,
     pieces: Option<crate::local_audio::Client>,
+    room_identity: Option<(String, libp2p::identity::Keypair)>,
+    last_block: std::sync::Arc<tokio::sync::Mutex<Option<Instant>>>,
     bilibili_tracks: std::sync::Arc<std::sync::Mutex<HashMap<String, (Instant, PlaybackTrack)>>>,
 }
 
 impl LocalMediaResolver {
-    fn remember(&mut self, track: &PlaybackTrack) {
+    fn remember(&self, track: &PlaybackTrack) {
         if let Some(key) = local_media_key(track) {
             self.bilibili_tracks
                 .lock()
@@ -182,13 +186,18 @@ impl LocalMediaResolver {
         let http = client.clone();
         let shared = track.clone();
         player.pieces = self.pieces.clone();
+        let fallback = self
+            .room_identity
+            .as_ref()
+            .and_then(|(room, key)| crate::buffered_audio::request(room, track, key));
         player.prepare_resolved_stream(
             client,
             operation_id,
             session_id,
             track.clone(),
             position_ms,
-            async move { cache.playable_track(&http, &shared, true).await },
+            fallback,
+            async move { cache.playable_track(&http, &shared).await },
         )
     }
 
@@ -196,45 +205,80 @@ impl LocalMediaResolver {
         &self,
         client: &reqwest::Client,
         track: &PlaybackTrack,
-        remember: bool,
     ) -> Result<PlaybackTrack> {
         let Some(key) = local_media_key(track) else {
             return Ok(track.clone());
         };
 
-        if let Some(local) = self
-            .bilibili_tracks
-            .lock()
-            .expect("media cache poisoned")
-            .get(&key)
-            .filter(|(at, _)| at.elapsed() < Duration::from_secs(10 * 60))
-            .map(|(_, media)| media.clone())
-        {
-            return Ok(merge_local_media(track, &local));
-        }
+        let resolved = self
+            .resolve(client, &track.bvid, track.part, Some(&key))
+            .await?;
+        Ok(merge_local_media(track, &resolved))
+    }
 
-        let resolved = bilibili::resolve_track(client, &track.bvid, track.part.saturating_sub(1))
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to resolve local bilibili media {} part {}",
-                    track.bvid, track.part
-                )
-            })?;
-        let playable = merge_local_media(track, &resolved);
-        if remember {
-            self.bilibili_tracks
-                .lock()
-                .expect("media cache poisoned")
-                .insert(key, (Instant::now(), resolved));
+    async fn resolve(
+        &self,
+        client: &reqwest::Client,
+        bvid: &str,
+        part: usize,
+        expected_id: Option<&str>,
+    ) -> Result<PlaybackTrack> {
+        // Serialize upstream lookups so enqueue, lookahead and playback share their
+        // result and a device-wide 412 cooldown. Cached URLs remain usable throughout.
+        let mut last_block = self.last_block.lock().await;
+        {
+            let mut tracks = self.bilibili_tracks.lock().expect("media cache poisoned");
+            tracks.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(600));
+            if let Some((_, media)) = tracks
+                .values()
+                .filter(|(_, t)| {
+                    t.bvid == bvid
+                        && t.part == part
+                        && expected_id.is_none_or(|id| t.track_id == id)
+                })
+                .max_by_key(|(at, _)| at)
+            {
+                return Ok(media.clone());
+            }
         }
-        Ok(playable)
+        if last_block.is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
+            return Err(bilibili::ResolutionCooldown.into());
+        }
+        let lookup = async {
+            #[cfg(test)]
+            if let Some(url) = &self.test_view_url {
+                return bilibili::resolve_track_from_view(
+                    client,
+                    bvid,
+                    part.saturating_sub(1),
+                    url,
+                )
+                .await;
+            }
+            bilibili::resolve_track(client, bvid, part.saturating_sub(1)).await
+        };
+        let result = lookup
+            .await
+            .with_context(|| format!("failed to resolve local bilibili media {bvid} part {part}"));
+        if result
+            .as_ref()
+            .is_err_and(bilibili::is_http_precondition_failed)
+        {
+            *last_block = Some(Instant::now());
+        }
+        let media = result?;
+        anyhow::ensure!(
+            expected_id.is_none_or(|id| id == media.track_id),
+            "Bilibili returned a different track for this part"
+        );
+        self.remember(&media);
+        Ok(media)
     }
 }
 
 fn local_media_key(track: &PlaybackTrack) -> Option<String> {
     (track.source_kind == "bilibili" && !track.bvid.is_empty() && track.part > 0)
-        .then(|| format!("bilibili:{}:{}", track.bvid, track.part))
+        .then(|| track.track_id.clone())
 }
 
 fn merge_local_media(shared: &PlaybackTrack, local: &PlaybackTrack) -> PlaybackTrack {
@@ -496,6 +540,7 @@ async fn run_network_with_output(
     }
     let mut swarm = Network::new(swarm, key, initial_room);
     local_media.pieces = Some(swarm.media.client.clone());
+    local_media.room_identity = swarm.room.clone().map(|room| (room, swarm.signer()));
     let mut imports: HashMap<String, ImportGuard> = HashMap::new();
     let mut transfer_tick = tokio::time::interval(Duration::from_millis(8));
     transfer_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -727,7 +772,7 @@ async fn run_network_with_output(
                             ).await;
                             swarm.media.register_source(d.clone(),source);
                         }
-                        local_media.remember(&track);
+
                         let item = QueueItem {
                             item_id: new_queue_item_id(local_peer_id, &track.track_id),
                             track,
@@ -780,9 +825,17 @@ async fn run_network_with_output(
                 #[cfg(test)]
                 Some(NetworkCommand::TestMediaClient(tx))=>{let _=tx.send(swarm.media.client.clone());}
                 #[cfg(test)]
+                Some(NetworkCommand::TestEnableMixer(view_url)) => {
+                    local_media.test_view_url = view_url;
+                    audio_player = Some(player::AudioPlayer::test_mixer());
+                }
+                #[cfg(test)]
                 Some(NetworkCommand::DialTestPeer(addr))=>{let _=swarm.dial(addr);}
                 #[cfg(test)]
-                Some(NetworkCommand::EnqueueTestTrack(track)) => pending_tracks.push_back(futures::future::ready((None,Ok((track,None)))).boxed()),
+                Some(NetworkCommand::EnqueueTestTrack(track)) => {
+                    local_media.remember(&track);
+                    pending_tracks.push_back(futures::future::ready((None,Ok((track,None)))).boxed());
+                }
                 #[cfg(test)]
                 Some(NetworkCommand::LearnTestCandidate(addr)) => swarm.remember_seed(addr),
                 #[cfg(test)]
@@ -814,7 +867,12 @@ async fn run_network_with_output(
                     if let Some(old)=swarm.room.clone(){swarm.media.retain_room(&old,&Default::default());}
                     let limit=swarm.media.limit;
                     swarm.media=Default::default();swarm.media.limit=limit;
-                    local_media = LocalMediaResolver{pieces:Some(swarm.media.client.clone()),..Default::default()};
+                    local_media = LocalMediaResolver {
+                        pieces: Some(swarm.media.client.clone()),
+                        room_identity: next.clone().map(|room| (room, swarm.signer())),
+                        last_block: local_media.last_block.clone(),
+                        ..Default::default()
+                    };
                     pending_tracks.clear();
                     failed_audio_sessions.clear();
                     history.clear();
@@ -1017,15 +1075,23 @@ async fn run_network_with_output(
                     part,
                     position: _,
                 }) => {
-                    send_status(
-                        &ui,
-                        Event::detail(
-                            "media.resolving",
-                            "Looking up audio on Bilibili.")
-                            .field("part",part),
-                    ).await;
                     let client = http_client.clone();
-                    pending_tracks.push_back(async move { (None,bilibili::resolve_track(&client, &bvid, part.saturating_sub(1)).await.map(|t|(t,None))) }.boxed());
+                    let resolver = local_media.clone();
+                    let known = music.queue.iter().map(|item| &item.track)
+                        .chain(music.playback_state().and_then(|s| s.track.as_ref()))
+                        .chain(buffer_coordinator.active().and_then(|op| op.state.track.as_ref()))
+                        .find(|t| t.source_kind == "bilibili" && t.bvid == bvid && t.part == part).cloned();
+                    if known.is_none() {
+                        send_status(&ui, Event::detail("media.resolving", "Looking up audio on Bilibili.")
+                            .field("part", part)).await;
+                    }
+                    pending_tracks.push_back(async move {
+                        let track = match known {
+                            Some(track) => Ok(track),
+                            None => resolver.resolve(&client, &bvid, part, None).await,
+                        };
+                        (None, track.map(|t| (t, None)))
+                    }.boxed());
                 }
                 Some(NetworkCommand::ShowQueue) => {
                     send_queue_view(&ui, local_peer_id, &music).await;
@@ -1370,7 +1436,7 @@ async fn run_network_with_output(
                         let cache = local_media.clone();
                         let client = http_client.clone();
                         let track = track.clone();
-                        async move { cache.playable_track(&client, &track, false).await }
+                        async move { cache.playable_track(&client, &track).await }
                     });
                 }
                 if audio_player.is_none()
@@ -1886,7 +1952,7 @@ fn reconcile_media_references(
                     .active()
                     .and_then(|o| o.state.track.as_ref()),
             )
-            .filter_map(|t| t.local_audio.as_ref().map(|d| d.info.root))
+            .filter_map(|t| crate::buffered_audio::reference(&room, t))
             .collect::<HashSet<_>>();
         if refs != swarm.media.refs {
             swarm.media.retain_room(&room, &refs);
@@ -2567,7 +2633,9 @@ async fn handle_swarm_event(
                 send_buffer_view(ui, ctx.buffer_coordinator, ctx.local_peer_id).await;
             }
         }
-        SwarmEvent::Behaviour(BehaviourEvent::Media(e)) => swarm.media_event(e),
+        SwarmEvent::Behaviour(BehaviourEvent::Media(e)) => {
+            swarm.media_event(e, ctx.audio_player.as_ref())
+        }
         SwarmEvent::Behaviour(BehaviourEvent::Directory(e)) => swarm.exchange(e),
         SwarmEvent::Behaviour(BehaviourEvent::Ping(e)) => swarm.ping(e),
         SwarmEvent::Behaviour(
@@ -8196,12 +8264,34 @@ mod tests {
 
     #[test]
     fn local_media_key_uses_bilibili_identity() {
-        let media = track("track", 120_000);
+        let media = track("bilibili:BV1Aa411N7ab:1:123", 120_000);
 
+        assert_eq!(local_media_key(&media), Some(media.track_id.clone()));
+    }
+
+    #[tokio::test]
+    async fn resolution_cooldown_reuses_only_the_matching_cached_part() {
+        let resolver = LocalMediaResolver::default();
+        *resolver.last_block.lock().await = Some(Instant::now());
+        let mut cached = track("bilibili:BV1Aa411N7ab:1:123", 60_000);
+        cached.bvid = "BV1Aa411N7ab".into();
+        resolver.remember(&cached);
+        let http = bilibili::client().unwrap();
         assert_eq!(
-            local_media_key(&media),
-            Some("bilibili:BV1A4411N7:1".to_string())
+            resolver
+                .resolve(&http, &cached.bvid, 1, None)
+                .await
+                .unwrap()
+                .track_id,
+            cached.track_id
         );
+        for (part, id) in [(2, None), (1, Some("bilibili:BV1Aa411N7ab:1:456"))] {
+            let err = resolver
+                .resolve(&http, &cached.bvid, part, id)
+                .await
+                .unwrap_err();
+            assert!(err.is::<bilibili::ResolutionCooldown>());
+        }
     }
 
     #[test]
@@ -8819,6 +8909,132 @@ mod tests {
         assert_eq!(stats[2], 0);
         listener.abort();
         owner.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn bilibili_412_listener_prepares_from_a_partially_buffered_room_peer() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = server.local_addr().unwrap();
+        let data = std::fs::read(crate::local_audio::tests::wav(120).path()).unwrap();
+        let blocks = Arc::new(AtomicU64::new(0));
+        let count = blocks.clone();
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = server.accept().await {
+                let mut lines = tokio::io::BufReader::new(&mut socket).lines();
+                let path = lines.next_line().await.unwrap().unwrap();
+                let mut range = None;
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((start, end)) = line
+                        .to_ascii_lowercase()
+                        .strip_prefix("range: bytes=")
+                        .and_then(|v| v.split_once('-'))
+                    {
+                        range = Some((
+                            start.parse::<usize>().unwrap(),
+                            end.parse::<usize>().unwrap(),
+                        ));
+                    }
+                }
+                if path.starts_with("GET /view?") {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    socket.write_all(b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                } else {
+                    assert!(path.starts_with("GET /audio "));
+                    let (status, start, end) = range
+                        .map_or(("200 OK", 0, data.len() - 1), |(s, e)| {
+                            ("206 Partial Content", s, e.min(data.len() - 1))
+                        });
+                    let header = format!(
+                        "HTTP/1.1 {status}\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        data.len(),
+                        end - start + 1
+                    );
+                    socket.write_all(header.as_bytes()).await.unwrap();
+                    let _ = socket.write_all(&data[start..=end]).await;
+                }
+            }
+        });
+        let (mut donor, donor_id, direct) = listen_test_peer("donor", "music", vec![]).await;
+        let (mut listener, _, _) = listen_test_peer("listener", "music", vec![direct]).await;
+        wait_for_peer_count(&mut donor, 1).await;
+        donor
+            .commands
+            .send(NetworkCommand::TestEnableMixer(None))
+            .await
+            .unwrap();
+        listener
+            .commands
+            .send(NetworkCommand::TestEnableMixer(Some(format!(
+                "http://{address}/view"
+            ))))
+            .await
+            .unwrap();
+        let mut song = track("bilibili:BV1Aa411N7ab:1:123", 120_000);
+        song.bvid = "BV1Aa411N7ab".into();
+        song.audio_url = format!("http://{address}/audio");
+        donor
+            .commands
+            .send(NetworkCommand::EnqueueTestTrack(song))
+            .await
+            .unwrap();
+        let mut blocked = false;
+        let mut received = false;
+        let mut ready = false;
+        let mut direct_bytes = 0;
+        listener
+            .recv_matching(Duration::from_secs(80), |e| {
+                match e {
+                    UiEvent::Log(log) => match log.code.as_str() {
+                        "media.bilibili_blocked" => blocked = true,
+                        "media.bilibili_peer_audio" => received = true,
+                        _ => {}
+                    },
+                    UiEvent::PlaybackCache(Some(cache))
+                        if cache.status == PlaybackCacheStatus::Ready =>
+                    {
+                        ready |= cache.buffered_until_ms >= media_cache::READY_WINDOW_MS;
+                    }
+                    UiEvent::MediaMetrics { neighbors, .. } => {
+                        if let Some(stats) = neighbors.get(&donor_id.to_string()) {
+                            direct_bytes = stats[1];
+                            assert_eq!(stats[2], 0);
+                        }
+                    }
+                    _ => {}
+                }
+                (blocked
+                    && received
+                    && ready
+                    && direct_bytes
+                        >= media_cache::READY_WINDOW_MS * crate::buffered_audio::BYTES_PER_MS)
+                    .then_some(())
+            })
+            .await;
+        assert!(direct_bytes < 120_000 * crate::buffered_audio::BYTES_PER_MS);
+        donor
+            .recv_matching(Duration::from_secs(15), |e| {
+                matches!(e, UiEvent::Playback(Some(view)) if view.playing).then_some(())
+            })
+            .await;
+        let seek = 61_123;
+        donor
+            .commands
+            .send(NetworkCommand::Seek(seek))
+            .await
+            .unwrap();
+        listener.recv_matching(Duration::from_secs(55), |e| {
+            matches!(e, UiEvent::PlaybackCache(Some(view)) if view.status == PlaybackCacheStatus::Ready
+                && view.buffered_from_ms == seek && view.buffered_until_ms >= seek + media_cache::READY_WINDOW_MS).then_some(())
+        }).await;
+        assert_eq!(blocks.load(Ordering::Relaxed), 1);
+        donor.abort();
+        listener.abort();
+        server_task.abort();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

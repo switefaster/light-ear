@@ -107,6 +107,7 @@ impl Event {
             ("range", "Media range request failed"),
             ("not found", "Resource unavailable"),
             ("403", "Access refused by media service"),
+            ("412", "Bilibili temporarily limited this device's requests"),
             ("network", "Network unavailable"),
         ]
         .iter()

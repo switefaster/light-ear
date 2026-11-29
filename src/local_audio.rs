@@ -42,6 +42,9 @@ pub struct AudioInfo {
     pub root: Hash,
     /// [sample-frame timestamp, absolute byte offset] for independently decodable seek starts.
     pub seek_points: Vec<[u64; 2]>,
+    /// Set only for signed requests for audio already buffered by room members.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffered_track: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Descriptor {
@@ -50,6 +53,16 @@ pub struct Descriptor {
     signature: Vec<u8>,
 }
 impl Descriptor {
+    pub(crate) fn signed(info: AudioInfo, key: &identity::Keypair) -> Result<Self> {
+        Ok(Self {
+            signature: key.sign(&Self::signing_bytes(&info))?,
+            public_key: key.public().encode_protobuf(),
+            info,
+        })
+    }
+    pub(crate) fn buffered(&self) -> bool {
+        self.info.format == crate::buffered_audio::FORMAT
+    }
     fn signing_bytes(info: &AudioInfo) -> Vec<u8> {
         let mut bytes = b"light-ear.local-audio/1\0".to_vec();
         serde_json::to_writer(&mut bytes, info).expect("serializable manifest");
@@ -70,7 +83,9 @@ impl Descriptor {
             && i.seek_points
                 .windows(2)
                 .all(|w| w[0][0] < w[1][0] && w[0][1] < w[1][1])
-            && matches!(i.format.as_str(), "mp3" | "wav" | "flac" | "m4a")
+            && ((i.buffered_track.is_none()
+                && matches!(i.format.as_str(), "mp3" | "wav" | "flac" | "m4a"))
+                || (self.buffered() && crate::buffered_audio::valid_info(i)))
             && identity::PublicKey::try_decode_protobuf(&self.public_key).is_ok_and(|key| {
                 key.to_peer_id().to_string() == i.owner
                     && key.verify(&Self::signing_bytes(i), &self.signature)
@@ -102,7 +117,29 @@ impl Descriptor {
         (self.info.room.clone(), self.info.root, index)
     }
     pub(crate) fn count(&self) -> u64 {
-        self.info.length.div_ceil(PIECE as u64)
+        if self.buffered() {
+            self.info.duration_ms
+        } else {
+            self.info.length.div_ceil(PIECE as u64)
+        }
+    }
+    pub(crate) fn piece_len(&self, index: u64) -> Option<u64> {
+        if index >= self.count() {
+            return None;
+        }
+        if self.buffered() {
+            Some(
+                crate::buffered_audio::slice_ms(index, self.info.duration_ms)
+                    * crate::buffered_audio::BYTES_PER_MS,
+            )
+        } else {
+            Some(
+                self.info
+                    .length
+                    .checked_sub(index.checked_mul(PIECE as u64)?)?
+                    .min(PIECE as u64),
+            )
+        }
     }
 }
 pub(crate) fn valid_track(t: &PlaybackTrack, room: &str, requester: Option<&str>) -> bool {
@@ -110,6 +147,7 @@ pub(crate) fn valid_track(t: &PlaybackTrack, room: &str, requester: Option<&str>
         None => t.source_kind != "local",
         Some(d) => {
             t.source_kind == "local"
+                && !d.buffered()
                 && t.audio_url.is_empty()
                 && t.referer.is_empty()
                 && d.valid(room)
@@ -144,9 +182,11 @@ pub(crate) struct Piece {
 impl Piece {
     pub(crate) fn valid(&self, d: &Descriptor, mut i: u64) -> bool {
         let mut n = d.count();
-        if i >= n || self.bytes.len() as u64 != (d.info.length - i * PIECE as u64).min(PIECE as u64)
-        {
+        if Some(self.bytes.len() as u64) != d.piece_len(i) {
             return false;
+        }
+        if d.buffered() {
+            return crate::buffered_audio::verify(d, i, self);
         }
         let mut h = leaf(&self.bytes);
         let mut proof = self.proof.iter();
@@ -442,6 +482,7 @@ impl Source {
         }
         let root = hash_at(&mut index, offset)?;
         let info = AudioInfo {
+            buffered_track: None,
             room,
             owner: key.public().to_peer_id().to_string(),
             title: path
@@ -456,11 +497,7 @@ impl Source {
             seek_points,
             sample_rate,
         };
-        let d = Descriptor {
-            signature: key.sign(&Descriptor::signing_bytes(&info))?,
-            info,
-            public_key: key.public().encode_protobuf(),
-        };
+        let d = Descriptor::signed(info, key)?;
         ensure!(d.valid(&d.info.room), "invalid local audio descriptor");
         progress(100);
         Ok((
@@ -519,8 +556,7 @@ impl Store {
         let entry = self.entries.get_mut(&key)?;
         let p = (|| {
             let mut f = File::open(&entry.path).ok()?;
-            let bytes_len = (d.info.length.checked_sub(i.checked_mul(PIECE as u64)?)?)
-                .min(PIECE as u64) as usize;
+            let bytes_len = d.piece_len(i)? as usize;
             let proof_len = entry.size.checked_sub(bytes_len)?;
             if proof_len > 32 * 32 || proof_len % 32 != 0 {
                 return None;
@@ -603,6 +639,10 @@ impl Store {
         });
     }
     pub(crate) fn pin(&mut self, d: &Descriptor, i: u64) {
+        if d.buffered() {
+            self.pinned = Some((d.key(i.saturating_sub(250)), i.saturating_add(15000)));
+            return;
+        }
         let window = (d.info.length as u128 * 15000 / d.info.duration_ms as u128 / PIECE as u128)
             .min(1024) as u64;
         self.pinned = Some((d.key(i.saturating_sub(1)), i + window + 1));

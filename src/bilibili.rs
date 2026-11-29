@@ -326,17 +326,28 @@ pub async fn resolve_track(
     bvid: &str,
     part_index: usize,
 ) -> Result<PlaybackTrack> {
-    let referer = video_referer(bvid);
-    let video = bilibili_api_get(
+    resolve_track_from_view(
         client,
-        format!("{BILIBILI_API}/web-interface/view"),
-        &referer,
+        bvid,
+        part_index,
+        &format!("{BILIBILI_API}/web-interface/view"),
     )
-    .query(&[("bvid", bvid)])
-    .send()
-    .await?
-    .read_result::<BilibiliVideoInfo>("video info")
-    .await?;
+    .await
+}
+
+pub(crate) async fn resolve_track_from_view(
+    client: &Client,
+    bvid: &str,
+    part_index: usize,
+    view_url: &str,
+) -> Result<PlaybackTrack> {
+    let referer = video_referer(bvid);
+    let video = bilibili_api_get(client, view_url.to_owned(), &referer)
+        .query(&[("bvid", bvid)])
+        .send()
+        .await?
+        .read_result::<BilibiliVideoInfo>("video info")
+        .await?;
 
     let page = video
         .pages
@@ -383,6 +394,9 @@ async fn select_with_dash_fallback(
         (_, Ok(audio)) if !audio.progressive => Ok(audio),
         (Ok(media), _) => Ok(media),
         (Err(_), Ok(media)) => Ok(media),
+        (Err(primary), Err(legacy)) if is_http_precondition_failed(&primary) => {
+            Err(primary).context(format!("Bilibili legacy lookup also failed: {legacy:#}"))
+        }
         (Err(primary), Err(legacy)) => Err(legacy).context(format!(
             "no playable Bilibili stream after primary lookup: {primary:#}"
         )),
@@ -689,13 +703,26 @@ fn is_bvid_boundary_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric()
 }
 
-fn is_http_precondition_failed(error: &anyhow::Error) -> bool {
+pub(crate) fn is_http_precondition_failed(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
-        cause
-            .downcast_ref::<BilibiliHttpStatusError>()
-            .is_some_and(|error| error.status == StatusCode::PRECONDITION_FAILED)
+        cause.is::<ResolutionCooldown>()
+            || cause
+                .downcast_ref::<crate::media_cache::MediaRangeError>()
+                .is_some_and(|err| err.status() == Some(StatusCode::PRECONDITION_FAILED))
+            || cause
+                .downcast_ref::<BilibiliHttpStatusError>()
+                .is_some_and(|error| error.status == StatusCode::PRECONDITION_FAILED)
     })
 }
+
+#[derive(Debug)]
+pub(crate) struct ResolutionCooldown;
+impl fmt::Display for ResolutionCooldown {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Bilibili resolution is cooling down after HTTP 412")
+    }
+}
+impl Error for ResolutionCooldown {}
 
 fn preview_body(body: &str) -> String {
     let mut preview = body
@@ -1087,6 +1114,31 @@ mod tests {
         .into();
 
         assert!(is_http_precondition_failed(&error));
+    }
+
+    #[tokio::test]
+    async fn failed_legacy_lookup_preserves_the_primary_412() {
+        let blocked = BilibiliHttpStatusError {
+            endpoint: "play url",
+            status: StatusCode::PRECONDITION_FAILED,
+            body_preview: String::new(),
+        };
+        let err = select_with_dash_fallback(Err(blocked.into()), async {
+            Err(anyhow!("missing DASH audio"))
+        })
+        .await
+        .err()
+        .unwrap();
+        assert!(is_http_precondition_failed(&err));
+        assert!(!is_http_precondition_failed(&anyhow!(
+            "track 412 has no audio"
+        )));
+        let denied = BilibiliHttpStatusError {
+            endpoint: "video info",
+            status: StatusCode::FORBIDDEN,
+            body_preview: String::new(),
+        };
+        assert!(!is_http_precondition_failed(&denied.into()));
     }
 
     #[test]

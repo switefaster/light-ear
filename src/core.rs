@@ -437,6 +437,8 @@ pub enum NetworkCommand {
     #[cfg(test)]
     TestMediaClient(tokio::sync::oneshot::Sender<crate::local_audio::Client>),
     #[cfg(test)]
+    TestEnableMixer(Option<String>),
+    #[cfg(test)]
     DialTestPeer(libp2p::Multiaddr),
     #[cfg(test)]
     LearnTestCandidate(libp2p::Multiaddr),

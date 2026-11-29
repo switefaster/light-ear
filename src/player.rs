@@ -1,4 +1,6 @@
 mod prefetch;
+mod room_audio;
+pub(crate) use room_audio::BufferedSource;
 
 use std::{
     collections::{HashSet, VecDeque},
@@ -53,7 +55,7 @@ const STREAM_TRANSIENT_RETRY_BASE_MS: u64 = 750;
 const STREAM_DECODE_IDLE_SLEEP_MS: u64 = 100;
 
 pub struct AudioPlayer {
-    stream: MixerDeviceSink,
+    stream: PlayerOutput,
     sink: Option<Player>,
     track_id: Option<String>,
     session_id: Option<String>,
@@ -69,6 +71,26 @@ pub struct AudioPlayer {
     volume: Arc<AtomicU32>,
     event_tx: mpsc::UnboundedSender<AudioPlayerEvent>,
     event_rx: mpsc::UnboundedReceiver<AudioPlayerEvent>,
+}
+
+enum PlayerOutput {
+    Device(MixerDeviceSink),
+    #[cfg(test)]
+    TestMixer(rodio::mixer::Mixer),
+}
+impl Drop for AudioPlayer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+impl PlayerOutput {
+    fn mixer(&self) -> &rodio::mixer::Mixer {
+        match self {
+            Self::Device(stream) => stream.mixer(),
+            #[cfg(test)]
+            Self::TestMixer(mixer) => mixer,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -123,6 +145,7 @@ struct SharedBytes {
 }
 
 struct StreamingBytesState {
+    input: room_audio::Input,
     chunks: Vec<StreamingByteChunk>,
     total_bytes: Option<u64>,
     canceled: bool,
@@ -173,6 +196,7 @@ struct StreamingSession {
 #[derive(Clone)]
 struct DecodeToken {
     canceled: Arc<AtomicBool>,
+    wake: Arc<tokio::sync::Notify>,
 }
 
 struct StreamRequestPacer {
@@ -245,7 +269,23 @@ impl AudioPlayer {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (stream, device_id) =
             open_output(settings.device.as_deref(), allow_missing, event_tx.clone())?;
-        Ok(Self {
+        Ok(Self::from_output(
+            PlayerOutput::Device(stream),
+            device_id,
+            settings,
+            event_tx,
+            event_rx,
+        ))
+    }
+
+    fn from_output(
+        stream: PlayerOutput,
+        device_id: Option<String>,
+        settings: &OutputSettings,
+        event_tx: mpsc::UnboundedSender<AudioPlayerEvent>,
+        event_rx: mpsc::UnboundedReceiver<AudioPlayerEvent>,
+    ) -> Self {
+        Self {
             stream,
             sink: None,
             track_id: None,
@@ -264,7 +304,26 @@ impl AudioPlayer {
             )),
             event_tx,
             event_rx,
-        })
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_mixer() -> Self {
+        let (mixer, _) = rodio::mixer::mixer(
+            NonZeroU16::new(2).unwrap(),
+            NonZeroU32::new(48_000).unwrap(),
+        );
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut player = Self::from_output(
+            PlayerOutput::TestMixer(mixer),
+            None,
+            &OutputSettings::default(),
+            tx,
+            rx,
+        );
+        // A headless mixer has no physical device to poll.
+        player.device_watcher.last_checked += Duration::from_secs(3600);
+        player
     }
 
     pub fn current_track_id(&self) -> Option<&str> {
@@ -428,7 +487,15 @@ impl AudioPlayer {
         position_ms: u64,
     ) -> Result<()> {
         let media = std::future::ready(Ok(track.clone()));
-        self.prepare_resolved_stream(client, operation_id, session_id, track, position_ms, media)
+        self.prepare_resolved_stream(
+            client,
+            operation_id,
+            session_id,
+            track,
+            position_ms,
+            None,
+            media,
+        )
     }
 
     pub(crate) fn prepare_resolved_stream(
@@ -438,6 +505,7 @@ impl AudioPlayer {
         session_id: String,
         track: PlaybackTrack,
         position_ms: u64,
+        fallback: Option<crate::local_audio::Descriptor>,
         media: impl std::future::Future<Output = Result<PlaybackTrack>> + Send + 'static,
     ) -> Result<()> {
         self.queue_prefetch.pause();
@@ -531,6 +599,9 @@ impl AudioPlayer {
             None
         };
         let bytes = SharedBytes::new();
+        if fallback.is_some() {
+            bytes.set_input(room_audio::Input::Resolving);
+        }
         if let Some(d) = &track.local_audio {
             bytes.inner.0.lock().unwrap().local = true;
             bytes.set_total(Some(d.info.length));
@@ -566,6 +637,7 @@ impl AudioPlayer {
         let download_position_ms = position_ms;
         let download_position = Arc::clone(&position);
         tokio::spawn(async move {
+            let peer_input = fallback.zip(pieces.clone());
             let result = async {
                 let playable = match warmed_media {
                     Some(playable) => playable,
@@ -597,6 +669,22 @@ impl AudioPlayer {
             .await;
             if let Err(err) = result {
                 if download_fail_bytes.is_canceled() {
+                    return;
+                }
+                if crate::bilibili::is_http_precondition_failed(&err)
+                    && let Some(source) = peer_input
+                    && download_fail_bytes.use_peers_before_decode(source)
+                {
+                    send_download_event(
+                        &event_tx,
+                        download_operation_id.as_deref(),
+                        &download_session_id,
+                        &download_track.track_id,
+                        crate::diagnostics::Event::warn(
+                            "media.bilibili_blocked",
+                            "Bilibili access is limited after HTTP 412. Looking for buffered audio from room members.",
+                        ),
+                    );
                     return;
                 }
                 let message = format!("{err:#}");
@@ -665,7 +753,7 @@ impl AudioPlayer {
             // A follower catching up after quorum commit receives a moving clock target
             // every tick. Let the same decoder reach it while its timeline advances.
             let catching_up = !self.playing
-                && streaming.track.local_audio.is_some()
+                && (streaming.track.local_audio.is_some() || streaming.bytes.peer_stream())
                 && (previous_target..=previous_target.saturating_add(media_cache::READY_WINDOW_MS))
                     .contains(&position_ms);
             self.position_ms = position_ms;
@@ -827,7 +915,7 @@ impl AudioPlayer {
             sink.stop();
         }
 
-        self.stream = stream;
+        self.stream = PlayerOutput::Device(stream);
         self.preferred_device = device;
         self.device_watcher.reset(device_id, Instant::now());
 
@@ -945,7 +1033,7 @@ impl AudioPlayer {
             true,
             self.event_tx.clone(),
         )?;
-        self.stream = stream;
+        self.stream = PlayerOutput::Device(stream);
         self.device_watcher.reset(device_id, Instant::now());
         Ok(())
     }
@@ -1761,11 +1849,13 @@ impl DecodeToken {
     fn new() -> Self {
         Self {
             canceled: Arc::new(AtomicBool::new(false)),
+            wake: Default::default(),
         }
     }
 
     fn cancel(&self) {
         self.canceled.store(true, Ordering::Relaxed);
+        self.wake.notify_one();
     }
 
     fn is_canceled(&self) -> bool {
@@ -1904,6 +1994,7 @@ impl SharedBytes {
             demand_changed: Default::default(),
             inner: Arc::new((
                 Mutex::new(StreamingBytesState {
+                    input: room_audio::Input::Original,
                     chunks: Vec::new(),
                     total_bytes: None,
                     canceled: false,
@@ -1940,6 +2031,9 @@ impl SharedBytes {
         let mut state = lock.lock().expect("streaming bytes lock poisoned");
         let range = chunk.range;
         if !chunk.bytes.is_empty() && !state.ranges.covers(range) {
+            if matches!(state.input, room_audio::Input::Resolving) {
+                state.input = room_audio::Input::Original;
+            }
             state.chunks.push(chunk);
             state.chunks.sort_by_key(|chunk| chunk.range.start);
             state.ranges.insert(range);
@@ -2426,7 +2520,7 @@ impl StreamingSession {
         self.pcm = pcm.clone();
         self.decoder = decoder.clone();
         self.decoder_operation = operation_id.clone();
-        if track.local_audio.is_some() {
+        if track.local_audio.is_some() || self.bytes.peer_stream() {
             // An audio callback finishing on the retired sink still owns its old clock.
             self.position_ms = Arc::new(AtomicU64::new(position_ms));
         } else {
@@ -3068,6 +3162,20 @@ fn decode_streaming_audio_inner(
     position_ms: u64,
     playback_position: Arc<AtomicU64>,
 ) -> Result<()> {
+    let mut progress = DecodeProgress {
+        bytes: &bytes,
+        pcm: &pcm,
+        events: &event_tx,
+        track: &track,
+        session: &session_id,
+        operation: operation_id.as_deref(),
+        target: position_ms,
+        ready: false,
+        last_cache_ms: 0,
+    };
+    if let Some(source) = bytes.peer_input(&decoder_token)? {
+        return room_audio::receive(&source, &mut progress, &decoder_token, &playback_position);
+    }
     let mut hint = Hint::new();
     hint.with_extension(track.local_audio.as_ref().map_or("m4a", |d| &d.info.format));
 
@@ -3124,8 +3232,6 @@ fn decode_streaming_audio_inner(
     .with_context(|| format!("failed to seek streaming audio to {position_ms}ms"))?;
     pcm.set_base_position(decode_base_position_ms);
 
-    let mut ready_sent = false;
-    let mut last_cache_event_ms: u64 = 0;
     let mut decode_errors = 0usize;
     let mut first_decode_error = None;
 
@@ -3191,57 +3297,7 @@ fn decode_streaming_audio_inner(
                 );
                 decode_errors = 0;
 
-                let (buffered_from_ms, buffered_until_ms) =
-                    stream_pcm_cache_window(&pcm, track.duration_ms);
-                if should_emit_stream_cache_event(
-                    buffered_until_ms,
-                    last_cache_event_ms,
-                    ready_sent,
-                    ready_until,
-                ) {
-                    last_cache_event_ms = buffered_until_ms;
-                    let _ = event_tx.send(AudioPlayerEvent::Cache {
-                        operation_id: operation_id.clone(),
-                        decoder_finished: false,
-                        view: PlaybackCacheView {
-                            session_id: session_id.clone(),
-                            track_id: track.track_id.clone(),
-                            status: if ready_sent {
-                                PlaybackCacheStatus::Ready
-                            } else {
-                                PlaybackCacheStatus::Preparing
-                            },
-                            buffered_from_ms,
-                            buffered_until_ms,
-                            duration_ms: track.duration_ms,
-                            error: None,
-                        },
-                    });
-                }
-
-                if !ready_sent && buffered_until_ms >= ready_until {
-                    ready_sent = true;
-                    bytes.mark_prepared();
-                    let _ = event_tx.send(AudioPlayerEvent::Prepared {
-                        operation_id: operation_id.clone(),
-                        session_id: session_id.clone(),
-                        track_id: track.track_id.clone(),
-                        buffered_until_ms,
-                    });
-                    let _ = event_tx.send(AudioPlayerEvent::Cache {
-                        operation_id: operation_id.clone(),
-                        decoder_finished: false,
-                        view: PlaybackCacheView {
-                            session_id: session_id.clone(),
-                            track_id: track.track_id.clone(),
-                            status: PlaybackCacheStatus::Ready,
-                            buffered_from_ms,
-                            buffered_until_ms,
-                            duration_ms: track.duration_ms,
-                            error: None,
-                        },
-                    });
-                }
+                progress.update();
 
                 throttle_streaming_decode(
                     &pcm,
@@ -3274,34 +3330,77 @@ fn decode_streaming_audio_inner(
         }
     }
 
-    pcm.complete();
-    let (buffered_from_ms, buffered_until_ms) = stream_pcm_cache_window(&pcm, track.duration_ms);
-    if !ready_sent {
-        if !stream_pcm_ready_for_position(&pcm, position_ms, track.duration_ms) {
-            bail!("audio ended before the requested playback window");
+    progress.finish()
+}
+
+struct DecodeProgress<'a> {
+    bytes: &'a SharedBytes,
+    pcm: &'a SharedPcm,
+    events: &'a mpsc::UnboundedSender<AudioPlayerEvent>,
+    track: &'a PlaybackTrack,
+    session: &'a str,
+    operation: Option<&'a str>,
+    target: u64,
+    ready: bool,
+    last_cache_ms: u64,
+}
+impl DecodeProgress<'_> {
+    fn ready_until(&self) -> u64 {
+        self.target
+            .saturating_add(media_cache::READY_WINDOW_MS)
+            .min(self.track.duration_ms)
+    }
+    fn update(&mut self) {
+        let (start, end) = stream_pcm_cache_window(self.pcm, self.track.duration_ms);
+        if should_emit_stream_cache_event(end, self.last_cache_ms, self.ready, self.ready_until()) {
+            self.last_cache_ms = end;
+            if !self.ready && end >= self.ready_until() {
+                self.mark_ready(end);
+            }
+            self.report_window(start, end, false);
         }
-        bytes.mark_prepared();
-        let _ = event_tx.send(AudioPlayerEvent::Prepared {
-            operation_id: operation_id.clone(),
-            session_id: session_id.clone(),
-            track_id: track.track_id.clone(),
+    }
+    fn mark_ready(&mut self, buffered_until_ms: u64) {
+        self.ready = true;
+        self.bytes.mark_prepared();
+        let _ = self.events.send(AudioPlayerEvent::Prepared {
+            operation_id: self.operation.map(str::to_owned),
+            session_id: self.session.to_owned(),
+            track_id: self.track.track_id.clone(),
             buffered_until_ms,
         });
     }
-    let _ = event_tx.send(AudioPlayerEvent::Cache {
-        operation_id,
-        decoder_finished: true,
-        view: PlaybackCacheView {
-            session_id,
-            track_id: track.track_id,
-            status: PlaybackCacheStatus::Ready,
-            buffered_from_ms,
-            buffered_until_ms,
-            duration_ms: track.duration_ms,
-            error: None,
-        },
-    });
-    Ok(())
+    fn report_window(&self, buffered_from_ms: u64, buffered_until_ms: u64, decoder_finished: bool) {
+        let _ = self.events.send(AudioPlayerEvent::Cache {
+            operation_id: self.operation.map(str::to_owned),
+            decoder_finished,
+            view: PlaybackCacheView {
+                session_id: self.session.to_owned(),
+                track_id: self.track.track_id.clone(),
+                status: if self.ready {
+                    PlaybackCacheStatus::Ready
+                } else {
+                    PlaybackCacheStatus::Preparing
+                },
+                buffered_from_ms,
+                buffered_until_ms,
+                duration_ms: self.track.duration_ms,
+                error: None,
+            },
+        });
+    }
+    fn finish(&mut self) -> Result<()> {
+        self.pcm.complete();
+        let (start, end) = stream_pcm_cache_window(self.pcm, self.track.duration_ms);
+        if !self.ready {
+            if !stream_pcm_ready_for_position(self.pcm, self.target, self.track.duration_ms) {
+                bail!("audio ended before the requested playback window");
+            }
+            self.mark_ready(end);
+        }
+        self.report_window(start, end, true);
+        Ok(())
+    }
 }
 
 fn seek_streaming_format(

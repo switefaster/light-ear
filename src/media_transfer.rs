@@ -358,13 +358,7 @@ impl Network {
                 view.queue = state
                     .items
                     .iter()
-                    .filter_map(|q| {
-                        q.track
-                            .local_audio
-                            .as_ref()
-                            .filter(|d| d.info.room == room)
-                            .map(|d| d.info.root)
-                    })
+                    .filter_map(|q| crate::buffered_audio::reference(room, &q.track))
                     .collect();
             }
             WireMessage::PlaybackState { state, .. }
@@ -375,9 +369,7 @@ impl Network {
                 view.playing = state
                     .track
                     .as_ref()
-                    .and_then(|t| t.local_audio.as_ref())
-                    .filter(|d| d.info.room == room)
-                    .map(|d| d.info.root);
+                    .and_then(|t| crate::buffered_audio::reference(room, t));
             }
             _ => return,
         }
@@ -414,7 +406,15 @@ impl Network {
                 })
         })
     }
+    fn buffered_member(&self, peer: &str, room: &str) -> bool {
+        self.directory.records.get(peer).is_some_and(|entry| {
+            entry.record.room.as_deref() == Some(room) && entry.record.issued + 90 > clock()
+        })
+    }
     fn media_authorized(&self, d: &Descriptor) -> bool {
+        if d.buffered() && !self.buffered_member(&d.info.owner, &d.info.room) {
+            return false;
+        }
         if self.room.as_ref() == Some(&d.info.room) {
             self.media.refs.contains(&d.info.root)
         } else {
@@ -429,6 +429,7 @@ impl Network {
             return;
         }
         if self.room.as_ref() != Some(&n.descriptor.info.room)
+            || n.index >= n.descriptor.count()
             || !self.media_authorized(&n.descriptor)
         {
             let _ = n.reply.send(None);
@@ -459,9 +460,9 @@ impl Network {
         if n.retry {
             self.media.retries += 1
         }
-        self.media_begin(req, Waiter::Local(n.reply, n.started));
+        self.media_begin(req, Waiter::Local(n.reply, n.started), None);
     }
-    fn media_begin(&mut self, req: Request, w: Waiter) {
+    fn media_begin(&mut self, req: Request, w: Waiter, source: Option<player::BufferedSource>) {
         let key = req.d.key(req.i);
         if let Some(f) = self.media.flights.get_mut(&key) {
             if f.req.d.info.length != req.d.info.length {
@@ -491,6 +492,10 @@ impl Network {
         let tx = self.media.disk_tx.clone();
         let d = req.d.clone();
         let index = req.i;
+        let member_key = (d.buffered()
+            && self.room.as_ref() == Some(&d.info.room)
+            && matches!(w, Waiter::Remote(..)))
+        .then(|| self.signer());
         let pin = matches!(w, Waiter::Local(..)) && !req.speculative;
         self.media.flights.insert(
             key.clone(),
@@ -509,7 +514,14 @@ impl Network {
             if pin {
                 s.pin(&d, index)
             }
-            let p = s.read(&d, index);
+            let p = match (s.read(&d, index), member_key) {
+                // Members can vouch for a verified cached slice after its donor leaves.
+                (Some(piece), Some(key)) => {
+                    crate::buffered_audio::sign(&d, index, piece.bytes, &key)
+                }
+                (None, Some(key)) => source.and_then(|s| s.read(&d, index, &key)),
+                (cached, None) => cached,
+            };
             let _ = tx.blocking_send(DiskResult(key, gen_id, p));
         });
     }
@@ -526,7 +538,12 @@ impl Network {
         for lane in 0..2 {
             // Distances from the owner along each tree, excluding the requesting branch.
             let mut dist = HashMap::new();
-            let mut todo = VecDeque::from([(f.req.d.info.owner.clone(), 0usize)]);
+            // A buffered request is signed by the listener. Its signer gives no
+            // information about which branch already has the audio.
+            let mut todo = VecDeque::new();
+            if !f.req.d.buffered() {
+                todo.push_back((f.req.d.info.owner.clone(), 0usize));
+            }
             let mut neighbors: HashMap<&str, Vec<&str>> = HashMap::new();
             for (a, b) in &self.plan.trees[lane] {
                 neighbors.entry(a).or_default().push(b);
@@ -556,6 +573,13 @@ impl Network {
                     .copies
                     .get(&(p, key.clone()))
                     .is_some_and(|t| t.elapsed() < Duration::from_secs(60));
+                let recent_supplier = f.req.d.buffered()
+                    && (1..=4).any(|back| {
+                        key.2
+                            .checked_sub(back * crate::buffered_audio::SLICE_MS)
+                            .and_then(|at| self.media.copies.get(&(p, f.req.d.key(at))))
+                            .is_some_and(|t| t.elapsed() < Duration::from_secs(15))
+                    });
                 let cost = self.media.links.get(id).map_or(0, |s| {
                     s.latency_ms / 150 + s.outstanding_bytes.div_ceil(PIECE as u64)
                 });
@@ -572,7 +596,10 @@ impl Network {
                 choices.push((
                     !near && !dist.contains_key(id),
                     !direct,
-                    delay + utilization + u64::from(lane != f.req.lane) + u64::from(!near),
+                    delay
+                        + utilization
+                        + u64::from(lane != f.req.lane)
+                        + u64::from(!near && !recent_supplier),
                     dist.get(id).copied().unwrap_or(512),
                     lane,
                     p,
@@ -590,7 +617,7 @@ impl Network {
         if !f.tried.is_empty() {
             self.media.retries += 1
         }
-        let bytes = (f.req.d.info.length - key.2 * PIECE as u64).min(PIECE as u64);
+        let bytes = f.req.d.piece_len(key.2).expect("admitted piece index");
         if f.req.trail.is_empty() && f.tried.is_empty() {
             self.media.assigned[lane] += bytes;
         }
@@ -709,7 +736,11 @@ impl Network {
             }
         }
     }
-    pub(in crate::backend) fn media_event(&mut self, e: rr::Event<Request, Option<Piece>>) {
+    pub(in crate::backend) fn media_event(
+        &mut self,
+        e: rr::Event<Request, Option<Piece>>,
+        player: Option<&player::AudioPlayer>,
+    ) {
         match e {
             rr::Event::Message {
                 peer,
@@ -766,7 +797,10 @@ impl Network {
                     return;
                 }
                 let lane = r.lane;
-                self.media_begin(r, Waiter::Remote(peer, request_id, channel, lane))
+                let source = (self.room.as_ref() == Some(&r.d.info.room))
+                    .then(|| player.and_then(|p| p.buffered_source(&r.d)))
+                    .flatten();
+                self.media_begin(r, Waiter::Remote(peer, request_id, channel, lane), source)
             }
             rr::Event::Message {
                 peer,
@@ -816,7 +850,18 @@ impl Network {
                     self.media_route(&key);
                     return;
                 }
-                if let Some(p) = response.filter(|p| p.valid(&f.req.d, key.2)) {
+                if let Some(p) = response.filter(|p| {
+                    (!f.req.d.buffered()
+                        || crate::buffered_audio::signer(p).is_some_and(|key| {
+                            self.buffered_member(&key.to_peer_id().to_string(), &f.req.d.info.room)
+                        }))
+                        && p.valid(&f.req.d, key.2)
+                }) {
+                    if f.req.d.buffered() && self.media.copies.len() < 8192 {
+                        self.media
+                            .copies
+                            .insert((peer, key.clone()), Instant::now());
+                    }
                     let d = f.req.d.clone();
                     let scope = f.scope.clone();
                     let tx = self.media.disk_tx.clone();

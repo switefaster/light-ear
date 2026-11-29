@@ -73,6 +73,7 @@ Keep their real libp2p transports and run the full suite with both decoder confi
   update survives a failed install and offline restarts of that version. Keep offline
   LAN startup available when the updater is unreachable and no update is known.
 - Local audio uses `src/local_audio.rs` for signed manifests, import, proofs, and temporary storage. `src/media_transfer.rs` serves verified 64 KiB pieces over reciprocal room-tree links. Keep native file paths local. Share the helper transit allowance with gossipsub and charge actual payload on the connection that carried it.
+- Bilibili HTTP 412 can switch a listener to signed, timestamped slices of already-decoded room audio. `src/buffered_audio.rs` defines the transfer format and `src/player/room_audio.rs` reads and serves the playback window. Serving a request must never seek the donor or trigger an upstream download. Keep room membership, track identity and signatures checked before admitting peer audio.
 - Probe local file contents before choosing the descriptor format and seek index.
   The filename supplies the display title only. Bind each supported codec to its container.
 - For MP3 preparation, start at the signed audio-frame cue and overlap at most four required pieces in the decoded readiness window. A delayed pre-seek playback snapshot must preserve the follower's active decoder and its operation ID.

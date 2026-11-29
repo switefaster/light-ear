@@ -1,0 +1,304 @@
+use super::*;
+use crate::{
+    buffered_audio as audio,
+    local_audio::{Client, Descriptor, Piece},
+};
+use libp2p::identity;
+
+type PeerInput = Arc<(Descriptor, Client)>;
+
+#[derive(Clone)]
+pub(super) enum Input {
+    Resolving,
+    Original,
+    Peers(PeerInput),
+}
+
+impl SharedBytes {
+    pub(super) fn use_peers_before_decode(&self, source: (Descriptor, Client)) -> bool {
+        let mut state = self.inner.0.lock().unwrap();
+        if !matches!(state.input, Input::Resolving) || state.canceled {
+            return false;
+        }
+        state.input = Input::Peers(Arc::new(source));
+        self.inner.1.notify_all();
+        true
+    }
+    pub(super) fn set_input(&self, input: Input) {
+        self.inner.0.lock().unwrap().input = input;
+        self.inner.1.notify_all();
+    }
+
+    pub(super) fn peer_stream(&self) -> bool {
+        matches!(self.inner.0.lock().unwrap().input, Input::Peers(_))
+    }
+
+    pub(super) fn peer_input(&self, token: &DecodeToken) -> Result<Option<PeerInput>> {
+        let (lock, cv) = &*self.inner;
+        let mut state = lock.lock().unwrap();
+        loop {
+            if token.is_canceled() || state.canceled {
+                bail!("stream canceled");
+            }
+            if let Some(error) = &state.error {
+                bail!("{error}");
+            }
+            match &state.input {
+                Input::Original => return Ok(None),
+                Input::Peers(source) => return Ok(Some(source.clone())),
+                Input::Resolving => {
+                    state = cv
+                        .wait_timeout(state, Duration::from_millis(100))
+                        .unwrap()
+                        .0
+                }
+            }
+        }
+    }
+}
+
+pub(crate) struct BufferedSource(SharedPcm);
+
+impl AudioPlayer {
+    pub(crate) fn buffered_source(&self, d: &Descriptor) -> Option<BufferedSource> {
+        let s = self.streaming.as_ref()?;
+        (d.buffered()
+            && s.track.source_kind == "bilibili"
+            && d.info.buffered_track.as_deref() == Some(s.track_id.as_str())
+            && s.duration_ms == d.info.duration_ms)
+            .then(|| BufferedSource(s.pcm.clone()))
+    }
+}
+
+impl BufferedSource {
+    // Runs on the media worker. Copy a short window under the PCM lock, then convert
+    // and sign outside it. A miss must never seek the donor or start a CDN request.
+    pub(crate) fn read(&self, d: &Descriptor, at: u64, key: &identity::Keypair) -> Option<Piece> {
+        let frames = audio::slice_ms(at, d.info.duration_ms) * audio::FRAMES_PER_MS;
+        if frames == 0 {
+            return None;
+        }
+        let (samples, channels, rate, phase) = {
+            let state = self.0.inner.0.lock().ok()?;
+            if state.canceled || state.error.is_some() {
+                return None;
+            }
+            let rate = u64::from(state.sample_rate?.get());
+            let channels = usize::from(state.channels?.get());
+            let start = at.checked_sub(state.base_position_ms)?.checked_mul(rate)?;
+            let first = usize::try_from(start / 1000).ok()?;
+            let phase = (start % 1000) * audio::FRAMES_PER_MS;
+            let last = first
+                .checked_add(((phase + (frames - 1) * rate) / u64::from(audio::RATE)) as usize)?;
+            let available = state.samples.len() / channels;
+            if available == 0 {
+                return None;
+            }
+            // The provider reports whole seconds for some videos. Fill only the short
+            // rounding gap at a confirmed end, never a missing mid-track range.
+            if last >= available
+                && !(state.complete
+                    && d.info
+                        .duration_ms
+                        .saturating_sub(state.base_position_ms + available as u64 * 1000 / rate)
+                        < 1000)
+            {
+                return None;
+            }
+            let begin = first.min(available) * channels;
+            let end = last.saturating_add(2).min(available) * channels;
+            (
+                state.samples.get(begin..end)?.to_vec(),
+                channels,
+                rate,
+                phase,
+            )
+        };
+        let mut bytes = Vec::with_capacity(frames as usize * 4);
+        for frame in 0..frames {
+            let pos = phase + frame * rate;
+            let index = (pos / u64::from(audio::RATE)) as usize * channels;
+            let mix = (pos % u64::from(audio::RATE)) as f32 / audio::RATE as f32;
+            for channel in [0, usize::from(channels > 1)] {
+                let a = samples.get(index + channel).copied().unwrap_or(0.0);
+                let b = samples
+                    .get(index + channels + channel)
+                    .copied()
+                    .unwrap_or(a);
+                let sample = ((a + (b - a) * mix) * 32768.0).round() as i16;
+                bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+        }
+        audio::sign(d, at, bytes, key)
+    }
+}
+
+pub(super) fn receive(
+    source: &PeerInput,
+    progress: &mut DecodeProgress<'_>,
+    token: &DecodeToken,
+    position: &AtomicU64,
+) -> Result<()> {
+    let (d, client) = &**source;
+    let duration = d.info.duration_ms;
+    progress.pcm.set_spec(
+        NonZeroU16::new(2).unwrap(),
+        NonZeroU32::new(audio::RATE).unwrap(),
+    )?;
+    let starts = std::iter::successors(Some(progress.target), |&at| {
+        (at < duration).then(|| at + audio::slice_ms(at, duration))
+    })
+    .take_while(|&at| at < duration);
+    // Keep a few pieces outstanding, but append in timestamp order even when
+    // different crossings answer out of order.
+    tokio::runtime::Handle::current().block_on(async {
+        let mut pieces = futures::stream::iter(starts.map(|at| client.fetch(d, at, false)))
+            .buffered(LOCAL_PIECES_IN_FLIGHT);
+        let mut first = true;
+        while !token.is_canceled() {
+            let next = tokio::select! {
+                biased;
+                _ = token.wake.notified() => return Ok(()),
+                next = pieces.next() => next,
+            };
+            let Some(piece) = next else {
+                return progress.finish();
+            };
+            let piece = piece?;
+            if first {
+                first = false;
+                send_download_event(
+                    progress.events,
+                    progress.operation,
+                    progress.session,
+                    &progress.track.track_id,
+                    crate::diagnostics::Event::info(
+                        "media.bilibili_peer_audio",
+                        "Receiving buffered Bilibili audio from room members.",
+                    )
+                    .recovers("media.bilibili_blocked"),
+                );
+            }
+            let samples: Vec<_> = piece
+                .bytes
+                .chunks_exact(2)
+                .map(|s| f32::from(i16::from_le_bytes([s[0], s[1]])) / 32768.0)
+                .collect();
+            progress.pcm.push_samples(&samples);
+            progress.update();
+            throttle_streaming_decode(progress.pcm, position, duration, token);
+        }
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn track() -> PlaybackTrack {
+        PlaybackTrack {
+            track_id: "bilibili:BV1Aa411N7ab:1:123".into(),
+            title: "Example".into(),
+            bvid: "BV1Aa411N7ab".into(),
+            part: 1,
+            source_kind: "bilibili".into(),
+            duration_ms: 180_123,
+            audio_url: String::new(),
+            referer: String::new(),
+            media_init_range: None,
+            media_index_range: None,
+            media_is_progressive: false,
+            local_audio: None,
+        }
+    }
+    #[test]
+    fn buffered_slices_bind_room_track_time_and_contents() {
+        let requester = identity::Keypair::generate_ed25519();
+        let donor = identity::Keypair::generate_ed25519();
+        let song = track();
+        let d = audio::request("music", &song, &requester).unwrap();
+        assert!(d.valid("music"));
+        assert!(!d.valid("elsewhere"));
+        assert!(!crate::local_audio::valid_track(&d.track(), "music", None));
+        let pcm = SharedPcm::new();
+        pcm.set_base_position(61_123);
+        pcm.set_spec(NonZeroU16::new(1).unwrap(), NonZeroU32::new(8_000).unwrap())
+            .unwrap();
+        // A partially decoded mono source, starting at a non-aligned seek.
+        pcm.push_samples(&vec![0.25; 8_000]);
+        let source = BufferedSource(pcm);
+        assert!(source.read(&d, 61_000, &donor).is_none());
+        assert!(source.read(&d, 62_250, &donor).is_none());
+        let partial = source.read(&d, 61_123, &donor).unwrap();
+        assert_eq!(partial.bytes.len(), 127 * 192);
+        assert!(partial.valid(&d, 61_123));
+        assert!(
+            partial
+                .bytes
+                .chunks_exact(2)
+                .all(|s| s == 8192i16.to_le_bytes())
+        );
+        let mut piece = source.read(&d, 61_250, &donor).unwrap();
+        assert_eq!(audio::signer(&piece).unwrap(), donor.public());
+        assert!(!piece.valid(&d, 61_500));
+        assert!(!piece.valid(
+            &audio::request("elsewhere", &song, &requester).unwrap(),
+            61_250
+        ));
+        let mut changed = song;
+        changed.track_id = "bilibili:BV1Aa411N7ab:1:456".into();
+        assert!(!piece.valid(
+            &audio::request("music", &changed, &requester).unwrap(),
+            61_250
+        ));
+        let mut cache = crate::local_audio::Store::default();
+        cache.put(&d, 61_250, &piece).unwrap();
+        assert_eq!(cache.read(&d, 61_250).unwrap().bytes, piece.bytes);
+        piece.bytes[0] ^= 1;
+        assert!(!piece.valid(&d, 61_250));
+        assert_eq!(audio::slice_ms(180_000, 180_123), 123);
+        source.0.cancel();
+        assert!(source.read(&d, 61_250, &donor).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn canceled_seek_releases_pending_peer_requests() {
+        let song = track();
+        let d = audio::request("music", &song, &identity::Keypair::generate_ed25519()).unwrap();
+        let (tx, mut needs) = mpsc::channel(8);
+        let bytes = SharedBytes::new();
+        bytes.set_input(Input::Resolving);
+        assert!(bytes.use_peers_before_decode((
+            d,
+            Client {
+                tx,
+                wake: Default::default()
+            }
+        )));
+        let cancel = DecodeToken::new();
+        let decoder = cancel.clone();
+        let (events, mut logs) = mpsc::unbounded_channel();
+        let worker = tokio::task::spawn_blocking(move || {
+            decode_streaming_audio(
+                bytes,
+                SharedPcm::new(),
+                decoder,
+                events,
+                Some("seek".into()),
+                "session".into(),
+                song,
+                61_123,
+                Arc::new(AtomicU64::new(61_123)),
+            );
+        });
+        let request = needs.recv().await.unwrap();
+        assert_eq!(request.index, 61_123);
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(2), worker)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(request.reply.is_closed());
+        assert!(logs.try_recv().is_err());
+    }
+}
