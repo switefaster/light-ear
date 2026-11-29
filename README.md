@@ -21,6 +21,8 @@ Enter a display name to connect. Relay and direct peer addresses are optional, a
 
 The public room browser lists rooms in your connected network. Select a room or enter a name to create one. **Settings → Leave room** returns to the browser on the same connection. Settings also contains the local playback device, media transfer controls, and searchable status log.
 
+**Settings → Status log** shows this launch. Turn on **Show diagnostics** for peer references, buffer thresholds and retry details. Logs save automatically. **Open log folder** opens the daily JSONL files and **Export this launch** saves a copy for troubleshooting. Files rotate at 5 MiB, with up to 50 MiB kept for 14 days.
+
 Build the desktop bundle:
 
 ```powershell
@@ -129,7 +131,7 @@ a delivery probe confirms the replacement path, relay links may close for that p
 
 ## Music sync
 
-Choose **Add local audio** in the queue to share an MP3, FLAC, PCM WAV, or AAC M4A. Import signs a piece index before enqueueing. Listeners can start with 12 seconds of decoded audio and serve verified pieces to other listeners. **Settings → Media transfer** shows peer traffic and lets you change the default 1 MiB/s upload limit. Local audio requires the coordinated v3 room upgrade.
+Choose **Add local audio** in the queue to share MP3, FLAC, PCM WAV, or AAC in M4A. The importer detects the format from the file contents, including files with a missing or incorrect extension. Import signs a piece index before enqueueing. Listeners can start with 12 seconds of decoded audio and serve verified pieces to other listeners. **Settings → Media transfer** shows peer traffic and lets you change the default 1 MiB/s upload limit. Local audio requires the coordinated v3 room upgrade.
 
 For Bilibili songs, the peer that starts the next queue item resolves the Bilibili BV through the web API, announces a buffer prepare phase, and every expected peer streams the audio URL locally with HTTP Range requests before playback starts. Range fetch and decode run outside the main libp2p event loop, so skip/cancel/vote messages can still be processed while media is preparing. Stale stream events are ignored if the playback session, buffer operation, or track changed.
 

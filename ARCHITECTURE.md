@@ -353,11 +353,12 @@ The frontend talks to Rust through stable Tauri commands:
 
 The backend sends `FrontendEvent` values. The event shape is intentionally UI-facing and not the same as the P2P wire schema. Peer overview, local cache progress, and status logs are diagnostic UI state; do not add P2P wire fields solely to support presentation.
 
-Status log export is a desktop file-system operation. The frontend serializes
-the current UI log entries as JSONL and calls a Tauri command; Rust uses the
-Tauri dialog plugin to show a save dialog, writes to the selected path, and
-returns the saved path. The desktop app should not rely on WebView Blob download
-behavior for this export.
+Desktop logging starts in Tauri setup. Rust components emit local, categorized events
+from `src/diagnostics.rs`. The background writer in `src/desktop_log.rs` assigns launch
+and sequence IDs, combines repeated incidents, and broadcasts the same records to
+Settings. A cross-process file lock protects daily UTC JSONL segments up to 5 MiB.
+Retention is 14 days and 50 MiB per device. Export reads the current launch from
+the native journal, including diagnostics, and uses the native save dialog.
 
 Clipboard-based queue auto-fill uses a Rust-side Tauri clipboard-manager command
 first, with WebView `navigator.clipboard` only as a fallback. The Rust command

@@ -5,6 +5,7 @@ use libp2p::{Multiaddr, PeerId, swarm::ConnectionId};
 use tokio::time::Instant;
 
 use crate::core::PeerConnectionView;
+use crate::diagnostics::Event;
 
 pub(crate) const DIRECT_PROMOTION_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 pub(crate) const DIRECT_PROMOTION_MEDIUM_RETRY_INTERVAL: Duration = Duration::from_secs(120);
@@ -24,7 +25,7 @@ pub(crate) enum RelayCloseReason {
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub(crate) enum ConnectionEffect {
-    Status(String),
+    Status(Event),
     ResetBackoff(PeerId),
     DialDirect {
         peer_id: PeerId,
@@ -323,9 +324,15 @@ impl ConnectionState {
         let mut effects = Vec::new();
 
         if is_relayed {
-            effects.push(ConnectionEffect::Status(format!(
-                "connected {peer_id} via relay"
-            )));
+            effects.push(ConnectionEffect::Status(
+                Event::info(
+                    "network.circuit_connected",
+                    "A relay circuit to the peer is ready.",
+                )
+                .reference("peer", peer_id)
+                .field("route", "relay")
+                .recovers("network.relay_repair"),
+            ));
             if !is_rendezvous_node && !self.is_chat_subscribed(peer_id) {
                 effects.extend(self.start_gossip_warmup(peer_id, now));
             }
@@ -342,23 +349,44 @@ impl ConnectionState {
         };
 
         if promotion_allowed {
+            effects.push(ConnectionEffect::Status(
+                Event::detail(
+                    "network.peer_connected",
+                    "The peer is reachable on a direct connection again.",
+                )
+                .reference("peer", peer_id)
+                .only_on_recovery("network.peer_dial_failed"),
+            ));
             effects.extend(self.reset_backoff(peer_id));
             if self.is_chat_subscribed(peer_id) {
                 if self.has_relayed(peer_id) {
                     self.schedule_relay_handoff(peer_id, now, &mut effects);
                 } else {
-                    effects.push(ConnectionEffect::Status(format!(
-                        "connected {peer_id} directly"
-                    )));
+                    effects.push(ConnectionEffect::Status(
+                        Event::detail(
+                            "network.direct_connected",
+                            "A direct connection to the peer is ready.",
+                        )
+                        .reference("peer", peer_id)
+                        .field("route", "direct")
+                        .recovers("network.promotion_failed"),
+                    ));
                 }
             } else if has_relayed_route {
-                effects.push(ConnectionEffect::Status(format!(
-                    "promoted {peer_id} to direct connection after gossip warmup timeout; keeping relay until chat subscription is ready"
-                )));
+                effects.push(ConnectionEffect::Status(Event::detail(
+                        "network.direct_warmup",
+                        "Direct connection opened after warmup. Keeping the relay until room subscription is ready.")
+                        .reference("peer",peer_id)));
             } else {
-                effects.push(ConnectionEffect::Status(format!(
-                    "connected {peer_id} directly"
-                )));
+                effects.push(ConnectionEffect::Status(
+                    Event::detail(
+                        "network.direct_connected",
+                        "A direct connection to the peer is ready.",
+                    )
+                    .reference("peer", peer_id)
+                    .field("route", "direct")
+                    .recovers("network.promotion_failed"),
+                ));
             }
         } else {
             effects.push(ConnectionEffect::CloseEarlyDirectConnection {
@@ -390,9 +418,16 @@ impl ConnectionState {
         let mut effects = Vec::new();
         if remaining_established > 0 {
             let route = if was_relayed { "relay" } else { "direct" };
-            effects.push(ConnectionEffect::Status(format!(
-                "{route} connection closed {peer_id}; {remaining_established} link(s) remain"
-            )));
+            effects.push(ConnectionEffect::Status(
+                Event::detail(
+                    "network.link_closed",
+                    format!(
+                        "One {route} connection closed. {remaining_established} other links remain."
+                    ),
+                )
+                .reference("peer", peer_id)
+                .field("remaining", remaining_established),
+            ));
         } else {
             self.backoffs.remove(&peer_id);
             self.chat_subscribers.remove(&peer_id);
@@ -400,7 +435,10 @@ impl ConnectionState {
             self.warmups.remove(&peer_id);
             self.warmup_completed.remove(&peer_id);
             self.relay_handoffs.remove(&peer_id);
-            effects.push(ConnectionEffect::Status(format!("disconnected {peer_id}")));
+            effects.push(ConnectionEffect::Status(Event::detail(
+                    "network.last_link_closed",
+                    "The last neighboring link to the peer closed. Other room routes may still be available.")
+                    .reference("peer",peer_id)));
         }
         effects
     }
@@ -447,9 +485,14 @@ impl ConnectionState {
         self.chat_subscribers.insert(peer_id);
         self.warmups.remove(&peer_id);
         self.warmup_completed.remove(&peer_id);
-        let mut effects = vec![ConnectionEffect::Status(format!(
-            "peer {peer_id} subscribed to chat"
-        ))];
+        let mut effects = vec![ConnectionEffect::Status(
+            Event::detail(
+                "network.subscribed",
+                "The peer subscribed to room messages.",
+            )
+            .reference("peer", peer_id)
+            .recovers("network.unsubscribed"),
+        )];
         self.maybe_promote_relayed_peer(peer_id, now, &mut effects);
 
         if self.has_direct(peer_id) {
@@ -463,14 +506,22 @@ impl ConnectionState {
         self.chat_subscribers.remove(&peer_id);
         if self.routes.contains_key(&peer_id) {
             self.relay_handoffs.remove(&peer_id);
-            return vec![ConnectionEffect::Status(format!(
-                "peer {peer_id} unsubscribed from chat while still connected; room messages require gossipsub readiness"
-            ))];
+            return vec![ConnectionEffect::Status(
+                Event::detail(
+                    "network.unsubscribed",
+                    "The peer is no longer subscribed to room messages.",
+                )
+                .reference("peer", peer_id),
+            )];
         }
 
-        vec![ConnectionEffect::Status(format!(
-            "peer {peer_id} unsubscribed from chat"
-        ))]
+        vec![ConnectionEffect::Status(
+            Event::detail(
+                "network.unsubscribed",
+                "The peer is no longer subscribed to room messages.",
+            )
+            .reference("peer", peer_id),
+        )]
     }
 
     pub(crate) fn promotion_tick(&mut self, now: Instant) -> Vec<ConnectionEffect> {
@@ -517,9 +568,11 @@ impl ConnectionState {
         if self.is_relay_only(peer_id) {
             self.record_direct_promotion_failure(peer_id, format!("DCUtR failed: {reason}"), now)
         } else {
-            vec![ConnectionEffect::Status(format!(
-                "direct upgrade failed with {peer_id}: {reason}"
-            ))]
+            vec![ConnectionEffect::Status(
+                Event::detail("network.upgrade_failed", "Direct upgrade failed.")
+                    .reference("peer", peer_id)
+                    .cause(reason),
+            )]
         }
     }
 
@@ -536,9 +589,14 @@ impl ConnectionState {
         {
             self.record_direct_promotion_failure(peer_id, reason, now)
         } else {
-            vec![ConnectionEffect::Status(format!(
-                "outgoing connection error {peer_id}: {reason}"
-            ))]
+            vec![ConnectionEffect::Status(
+                Event::detail(
+                    "network.peer_dial_failed",
+                    "Could not establish an outgoing connection to the peer.",
+                )
+                .reference("peer", peer_id)
+                .cause(reason),
+            )]
         }
     }
 
@@ -559,17 +617,28 @@ impl ConnectionState {
         };
 
         if let Some(retry_after) = retry_after {
-            vec![ConnectionEffect::Status(format!(
-                "direct promotion failed for {peer_id} ({failures}/{DIRECT_PROMOTION_MAX_FAILURES}): {reason}; retrying in {}",
-                format_retry_duration(retry_after)
-            ))]
+            vec![ConnectionEffect::Status(
+                Event::detail(
+                    "network.promotion_failed",
+                    format!(
+                        "Direct connection failed. Keeping the relay and retrying in {}.",
+                        format_retry_duration(retry_after)
+                    ),
+                )
+                .reference("peer", peer_id)
+                .field("attempts", failures)
+                .field("retry_seconds", retry_after.as_secs())
+                .cause(reason),
+            )]
         } else {
             if let Some(backoff) = self.backoffs.get_mut(&peer_id) {
                 backoff.suspended_reported = true;
             }
-            vec![ConnectionEffect::Status(format!(
-                "direct promotion suspended for {peer_id} after {failures} failures: {reason}; waiting for new direct addresses"
-            ))]
+            vec![ConnectionEffect::Status(Event::detail(
+                    "network.promotion_suspended",
+                    "Direct attempts are suspended until new addresses arrive. The relay remains available.")
+                    .reference("peer",peer_id)
+                    .field("attempts",failures))]
         }
     }
 
@@ -601,10 +670,14 @@ impl ConnectionState {
         }
 
         self.warmups.insert(peer_id, GossipsubWarmup::new(now));
-        vec![ConnectionEffect::Status(format!(
-            "waiting up to {} for {peer_id} to subscribe to chat before direct promotion",
-            format_retry_duration(GOSSIP_WARMUP_TIMEOUT)
-        ))]
+        vec![ConnectionEffect::Status(
+            Event::detail(
+                "network.warmup",
+                "Waiting for room subscription before attempting a direct connection.",
+            )
+            .reference("peer", peer_id)
+            .field("timeout_seconds", GOSSIP_WARMUP_TIMEOUT.as_secs()),
+        )]
     }
 
     fn gossip_warmup_allows_promotion(
@@ -632,9 +705,13 @@ impl ConnectionState {
 
         self.warmups.remove(&peer_id);
         self.warmup_completed.insert(peer_id);
-        effects.push(ConnectionEffect::Status(format!(
-            "gossipsub warmup timed out for {peer_id}; trying direct promotion anyway"
-        )));
+        effects.push(ConnectionEffect::Status(
+            Event::detail(
+                "network.warmup_expired",
+                "Room subscription warmup expired. Trying a direct connection.",
+            )
+            .reference("peer", peer_id),
+        ));
         true
     }
 
@@ -676,18 +753,25 @@ impl ConnectionState {
             }
         };
         if let Some(failures) = suspended_failures {
-            effects.push(ConnectionEffect::Status(format!(
-                "direct promotion suspended for {peer_id} after {failures} failures; waiting for new direct addresses"
-            )));
+            effects.push(ConnectionEffect::Status(Event::detail(
+                    "network.promotion_suspended",
+                    "Direct attempts are suspended until new addresses arrive. The relay remains available.")
+                    .reference("peer",peer_id)
+                    .field("attempts",failures)));
             return;
         }
 
         let addresses = prioritize_multiaddrs(addresses.into_iter().collect());
         let address_count = addresses.len();
         effects.push(ConnectionEffect::DialDirect { peer_id, addresses });
-        effects.push(ConnectionEffect::Status(format!(
-            "trying direct connection to {peer_id} ({address_count} candidate address(es))"
-        )));
+        effects.push(ConnectionEffect::Status(
+            Event::detail(
+                "network.direct_attempt",
+                "Trying direct connection candidates.",
+            )
+            .reference("peer", peer_id)
+            .field("candidates", address_count),
+        ));
     }
 
     fn reset_backoff(&mut self, peer_id: PeerId) -> Vec<ConnectionEffect> {
@@ -718,10 +802,14 @@ impl ConnectionState {
 
         let deadline = now + DIRECT_RELAY_HANDOFF_GRACE;
         if self.relay_handoffs.insert(peer_id, deadline).is_none() {
-            effects.push(ConnectionEffect::Status(format!(
-                "direct connection ready with {peer_id}; keeping relay for {} handoff",
-                format_retry_duration(DIRECT_RELAY_HANDOFF_GRACE)
-            )));
+            effects.push(ConnectionEffect::Status(
+                Event::detail(
+                    "network.handoff",
+                    "The direct link is ready. Keeping the relay during delivery verification.",
+                )
+                .reference("peer", peer_id)
+                .field("grace_seconds", DIRECT_RELAY_HANDOFF_GRACE.as_secs()),
+            ));
         }
     }
 
@@ -924,11 +1012,11 @@ mod tests {
         );
     }
 
-    fn status_text(effects: &[ConnectionEffect]) -> Vec<&str> {
+    fn statuses(effects: &[ConnectionEffect]) -> Vec<&Event> {
         effects
             .iter()
             .filter_map(|effect| match effect {
-                ConnectionEffect::Status(status) => Some(status.as_str()),
+                ConnectionEffect::Status(status) => Some(status),
                 _ => None,
             })
             .collect()
@@ -962,9 +1050,10 @@ mod tests {
         assert!(state.has_relayed(peer));
         assert!(!state.has_direct(peer));
         assert!(
-            status_text(&effects)
+            statuses(&effects)
                 .iter()
-                .any(|status| status.contains("direct connection closed"))
+                .any(|status| status.code == "network.link_closed"
+                    && status.details["remaining"] == 1)
         );
 
         let effects = state.connection_closed(peer, cid(1), true, 0);
@@ -1036,9 +1125,9 @@ mod tests {
             now + GOSSIP_WARMUP_TIMEOUT + Duration::from_secs(1),
         );
         assert!(
-            status_text(&effects)
+            statuses(&effects)
                 .iter()
-                .any(|status| status.contains("keeping relay until chat subscription"))
+                .any(|status| status.code == "network.direct_warmup")
         );
         assert!(state.has_relayed(peer));
     }
@@ -1055,9 +1144,9 @@ mod tests {
 
         let effects = state.chat_subscribed(peer, now + GOSSIP_WARMUP_TIMEOUT);
         assert!(
-            status_text(&effects)
+            statuses(&effects)
                 .iter()
-                .any(|status| status.contains("keeping relay"))
+                .any(|status| status.code == "network.handoff")
         );
         assert!(
             !effects
@@ -1114,9 +1203,9 @@ mod tests {
 
         assert!(!state.is_chat_subscribed(peer));
         assert!(
-            status_text(&effects)
+            statuses(&effects)
                 .iter()
-                .any(|status| status.contains("room messages require gossipsub readiness"))
+                .any(|status| status.code == "network.unsubscribed")
         );
     }
 
@@ -1290,9 +1379,10 @@ mod tests {
             now + Duration::from_secs(1),
         );
         assert!(
-            status_text(&first)
+            statuses(&first)
                 .iter()
-                .any(|status| status.contains("(1/10)"))
+                .any(|status| status.code == "network.promotion_failed"
+                    && status.details["attempts"] == 1)
         );
 
         let duplicate = state.dcutr_failed(
@@ -1316,11 +1406,19 @@ mod tests {
 
             let backoff = state.backoffs.get(&peer).unwrap();
             assert_eq!(backoff.failures, expected_failures);
-            let statuses = status_text(&effects).join("\n");
+            let statuses = statuses(&effects);
             if let Some(retry_after) = expected_retry_after {
-                assert!(statuses.contains(&format_retry_duration(retry_after)));
+                assert!(
+                    statuses
+                        .iter()
+                        .any(|e| e.details["retry_seconds"] == retry_after.as_secs())
+                );
             } else {
-                assert!(statuses.contains("suspended"));
+                assert!(
+                    statuses
+                        .iter()
+                        .any(|e| e.code == "network.promotion_suspended")
+                );
             }
             failure_time += DIRECT_PROMOTION_FAILURE_DEDUP_WINDOW + Duration::from_secs(1);
         }
@@ -1362,9 +1460,9 @@ mod tests {
         let effects = state.outgoing_connection_error(peer, "regular dial failed".to_string(), now);
 
         assert!(
-            status_text(&effects)
+            statuses(&effects)
                 .iter()
-                .any(|status| status.contains(&peer.to_string()))
+                .any(|status| status.details["peer"] == crate::diagnostics::short_ref(peer))
         );
         assert!(state.routes().contains_key(&other));
     }

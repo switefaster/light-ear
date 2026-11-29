@@ -73,6 +73,8 @@ Keep their real libp2p transports and run the full suite with both decoder confi
   update survives a failed install and offline restarts of that version. Keep offline
   LAN startup available when the updater is unreachable and no update is known.
 - Local audio uses `src/local_audio.rs` for signed manifests, import, proofs, and temporary storage. `src/media_transfer.rs` serves verified 64 KiB pieces over reciprocal room-tree links. Keep native file paths local. Share the helper transit allowance with gossipsub and charge actual payload on the connection that carried it.
+- Probe local file contents before choosing the descriptor format and seek index.
+  The filename supplies the display title only. Bind each supported codec to its container.
 - For MP3 preparation, start at the signed audio-frame cue and overlap at most four required pieces in the decoded readiness window. A delayed pre-seek playback snapshot must preserve the follower's active decoder and its operation ID.
 - Run `cargo test --lib --locked` with loopback TCP, then repeat with `--features fdk-aac-decoder`. The local audio fixtures cover codec output, distant seek, shared-bridge reuse, congestion, and source loss.
 - The v3 directory is network-wide. Keep memberships and vote electorates independent of transport neighbors and transient forwarding subscriptions. Directory request-response carries discovery records only. Room data and probes use the two gossipsub trees. Keep browse, join and leave on the same swarm identity.
@@ -281,12 +283,11 @@ Keep their real libp2p transports and run the full suite with both decoder confi
 - Peer display names are UI aliases learned from name claims and chat/history
   records. Queue requester and playback leader labels should use those aliases
   when available, but peer id remains the unique identity.
-- Desktop status logs are structured on the frontend from existing status
-  events. Keep backend status text low-noise and actionable; do not add P2P wire
-  fields solely to support log filtering or presentation. Log export should use
-  the Tauri dialog plugin from a Rust command to ask for a save path, then write
-  JSONL from Rust; do not rely on WebView Blob/download behavior for desktop
-  exports.
+- Desktop events originate in Rust as `diagnostics::Event`. Log controlled messages,
+  safe room and track labels, numeric diagnostics and short correlation references.
+  Keep raw errors, paths, addresses, credentials, chat and room protocol payloads out
+  of logs. The native desktop journal owns sequencing, repetition summaries, rotation
+  and export. Settings reads this launch and opens the platform log directory.
 
 ## Manual smoke test
 

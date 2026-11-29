@@ -254,7 +254,7 @@ pub(in crate::backend) struct Media {
     report_changed: bool,
     have_updates: HashMap<(PeerId, String, local_audio::Hash), Request>,
     next_have: Instant,
-    notices: VecDeque<String>,
+    notices: VecDeque<Event>,
 }
 impl Default for Media {
     fn default() -> Self {
@@ -653,7 +653,17 @@ impl Network {
             match w {
                 Waiter::Local(tx, requested) => {
                     if p.is_some() && !f.req.speculative {
-                        self.media.waiting = None;
+                        if self.media.waiting.take().is_some() {
+                            self.media.notices.push_back(
+                                Event::info(
+                                    "media.source_recovered",
+                                    "A peer supplied requested audio again.",
+                                )
+                                .reference("source", format!("{:x?}", f.req.d.info.root))
+                                .label("track", &f.req.d.info.title)
+                                .recovers("media.source_missing"),
+                            );
+                        }
                         self.media
                             .samples
                             .push_back((Instant::now(), requested.elapsed().as_millis() as u64));
@@ -667,7 +677,12 @@ impl Network {
                         self.media.waiting = Some(Instant::now());
                         self.media
                             .notices
-                            .push_back("Waiting for an audio source".into());
+                            .push_back(Event::warn(
+                                    "media.source_missing",
+                                    "Waiting for an audio source. No reachable peer supplied the requested piece.")
+                                    .reference("source",format!("{:x?}",f.req.d.info.root))
+                                    .label("track",&f.req.d.info.title)
+                                    .field("piece",f.req.i));
                     }
                     let _ = tx.send(p.as_deref().cloned());
                 }
@@ -886,7 +901,7 @@ impl Network {
             }
         }
     }
-    pub(in crate::backend) fn media_tick(&mut self, ui: &mpsc::Sender<UiEvent>) {
+    pub(in crate::backend) async fn media_tick(&mut self, ui: &mpsc::Sender<UiEvent>) {
         let now = Instant::now();
         self.media.flights.retain(|_, f| {
             f.wait.retain(|w| match w {
@@ -1010,8 +1025,8 @@ impl Network {
                 self.media.credit -= bytes as f64;
             }
         }
-        if let Some(text) = self.media.notices.pop_front() {
-            let _ = ui.try_send(UiEvent::Status(text));
+        if let Some(event) = self.media.notices.pop_front() {
+            send_status(ui, event).await;
         }
         if now - self.media.report > Duration::from_secs(2) {
             let elapsed = (now - self.media.report).as_secs_f64();

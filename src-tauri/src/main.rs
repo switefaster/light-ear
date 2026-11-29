@@ -15,6 +15,10 @@ use light_ear::{
     backend::{self, BackendConfig},
     core::{FrontendEvent, NetworkCommand},
 };
+use light_ear::{
+    desktop_log::{DesktopLog, Record},
+    diagnostics::Event,
+};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tauri_plugin_clipboard_manager::ClipboardExt;
@@ -26,6 +30,7 @@ use tokio::sync::{Mutex, mpsc};
 struct BackendState {
     commands: Mutex<Option<mpsc::Sender<NetworkCommand>>>,
     closing: AtomicBool,
+    stopped: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
 }
 
 #[derive(Default)]
@@ -169,6 +174,8 @@ async fn start_backend(
 
     let (command_tx, command_rx) = mpsc::channel(64);
     let (event_tx, mut event_rx) = mpsc::channel(256);
+    let (stopped, finished) = tokio::sync::oneshot::channel();
+    *state.stopped.lock().await = Some(finished);
     *commands = Some(command_tx);
 
     thread::spawn(move || {
@@ -178,6 +185,7 @@ async fn start_backend(
         {
             Ok(runtime) => runtime,
             Err(err) => {
+                record(&app, Event::error("system.runtime_failed","The network runtime could not start. Restart the application to reconnect.").cause(&err));
                 let _ = app.emit("backend-error", format!("failed to start runtime: {err}"));
                 return;
             }
@@ -188,6 +196,10 @@ async fn start_backend(
             let forward_events = tokio::task::spawn_local(async move {
                 let mut taskbar = taskbar::Taskbar::default();
                 while let Some(event) = event_rx.recv().await {
+                    if let FrontendEvent::Log(entry) = event {
+                        record(&event_app, entry);
+                        continue;
+                    }
                     taskbar.observe(&window, &event);
                     if !matches!(event, FrontendEvent::IncomingChat) {
                         let _ = event_app.emit("backend-event", event);
@@ -204,10 +216,19 @@ async fn start_backend(
             )
             .await
             {
+                record(
+                    &app,
+                    Event::error(
+                        "network.stopped",
+                        "The network stopped unexpectedly. Restart the application to reconnect.",
+                    )
+                    .cause(format!("{err:#}")),
+                );
                 let _ = app.emit("backend-error", format!("{err:#}"));
             }
             let _ = forward_events.await;
         });
+        let _ = stopped.send(());
     });
 
     Ok(())
@@ -238,7 +259,6 @@ async fn enqueue_local_audio(
         app.dialog()
             .file()
             .set_title("Add local audio")
-            .add_filter("Audio", &["mp3", "flac", "wav", "m4a"])
             .blocking_pick_file()
     })
     .await
@@ -316,11 +336,17 @@ async fn set_volume(state: State<'_, BackendState>, percent: u8) -> Result<(), S
 }
 
 #[tauri::command]
-async fn list_output_devices() -> Result<Vec<light_ear::player::OutputDevice>, String> {
-    tauri::async_runtime::spawn_blocking(light_ear::player::list_output_devices)
+async fn list_output_devices(
+    app: AppHandle,
+) -> Result<Vec<light_ear::player::OutputDevice>, String> {
+    let result = tauri::async_runtime::spawn_blocking(light_ear::player::list_output_devices)
         .await
         .map_err(|e| e.to_string())?
-        .map_err(|e| format!("{e:#}"))
+        .map_err(|e| format!("{e:#}"));
+    if let Err(e) = &result {
+        record(&app,Event::warn("output.enumeration_failed","Could not list local audio outputs. Refresh the list or check the system sound settings.").cause(e));
+    }
+    result
 }
 
 #[tauri::command]
@@ -362,51 +388,149 @@ async fn vote(state: State<'_, BackendState>, approve: bool) -> Result<(), Strin
 }
 
 #[tauri::command]
-async fn export_status_logs(
-    app: AppHandle,
-    filename: String,
-    content: String,
-) -> Result<Option<String>, String> {
-    if content.trim().is_empty() {
-        return Err("log export is empty".to_string());
-    }
-    if content.len() > 8 * 1024 * 1024 {
-        return Err("log export is too large".to_string());
-    }
+async fn export_status_logs(app: AppHandle) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let logger = app.state::<DesktopLog>();
+        let filename = format!("light-ear-{}.jsonl", &logger.launch_id[..12]);
+        let mut dialog = app
+            .dialog()
+            .file()
+            .set_title("Export light-ear log")
+            .add_filter("JSON Lines", &["jsonl"])
+            .set_file_name(filename);
+        if let Ok(directory) = app
+            .path()
+            .download_dir()
+            .or_else(|_| app.path().app_data_dir())
+        {
+            dialog = dialog.set_directory(directory);
+        }
 
-    let filename = sanitize_log_filename(&filename);
-    let mut dialog = app
-        .dialog()
-        .file()
-        .set_title("Export light-ear log")
-        .add_filter("JSON Lines", &["jsonl"])
-        .set_file_name(filename);
-    if let Ok(directory) = app
-        .path()
-        .download_dir()
-        .or_else(|_| app.path().app_data_dir())
-    {
-        dialog = dialog.set_directory(directory);
-    }
+        let Some(path) = dialog.blocking_save_file() else {
+            return Ok(None);
+        };
+        let path = path
+            .into_path()
+            .map_err(|err| format!("unsupported log export path: {err}"))?;
+        let path = normalize_log_export_path(path);
+        logger
+            .export(path.clone())
+            .map_err(|e| format!("Could not export this launch. {e}"))?;
+        Ok(Some(path.display().to_string()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
 
-    let Some(path) = dialog.blocking_save_file() else {
-        return Ok(None);
+fn record(app: &AppHandle, event: Event) {
+    app.state::<DesktopLog>().record(event);
+}
+
+#[tauri::command]
+async fn launch_logs(app: AppHandle) -> Result<Vec<Record>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<DesktopLog>()
+            .snapshot()
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+async fn open_log_folder(app: AppHandle) -> Result<(), String> {
+    let dir = app.state::<DesktopLog>().directory.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        #[cfg(target_os = "windows")]
+        let opener = "explorer.exe";
+        #[cfg(target_os = "macos")]
+        let opener = "open";
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let opener = "xdg-open";
+        std::process::Command::new(opener)
+            .arg(&dir)
+            .spawn()
+            .map(|mut child| {
+                thread::spawn(move || child.wait());
+            })
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum InterfaceIssue {
+    CommandFailed,
+    ProfileUnsaved,
+}
+#[tauri::command]
+fn report_interface_issue(app: AppHandle, issue: InterfaceIssue, command: Option<String>) {
+    let event = match issue {
+        InterfaceIssue::CommandFailed => match command.as_deref() {
+            Some("start_backend") => Event::error(
+                "network.start_failed",
+                "Peer discovery could not start. Check the connection settings and retry.",
+            ),
+            Some("join_room" | "leave_room") => Event::warn(
+                "network.room_change_failed",
+                "The room change could not be applied. Check the network connection.",
+            ),
+            Some(
+                "enqueue_bilibili"
+                | "enqueue_local_audio"
+                | "remove_queue_item"
+                | "move_queue_item",
+            ) => Event::warn(
+                "queue.command_failed",
+                "The queue change could not be submitted to the room.",
+            ),
+            Some("vote") => Event::warn("vote.submit_failed", "The ballot could not be submitted."),
+            Some("pause" | "resume" | "seek" | "skip") => Event::warn(
+                "playback.command_failed",
+                "The playback request could not be submitted.",
+            ),
+            Some("send_chat") => Event::warn(
+                "network.chat_command_failed",
+                "The message could not be submitted for delivery.",
+            ),
+            Some("set_media_upload_limit") => Event::warn(
+                "media.limit_failed",
+                "The upload limit could not be applied.",
+            ),
+            _ => Event::warn(
+                "system.command_failed",
+                "The requested control could not be applied. Check the connection and try again.",
+            ),
+        },
+        InterfaceIssue::ProfileUnsaved => Event::warn(
+            "system.profile_unsaved",
+            "Connection settings could not be saved on this device.",
+        ),
     };
-    let path = path
-        .into_path()
-        .map_err(|err| format!("unsupported log export path: {err}"))?;
-    let path = normalize_log_export_path(path);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|err| format!("failed to create log export directory: {err}"))?;
-    }
-    fs::write(&path, content).map_err(|err| format!("failed to write log export: {err}"))?;
-
-    Ok(Some(path.display().to_string()))
+    record(&app, event);
 }
 
 #[tauri::command]
 async fn check_for_update(
+    app: AppHandle,
+    state: State<'_, UpdaterState>,
+) -> Result<Option<UpdateInfo>, String> {
+    let result = check_startup_update(app.clone(), state).await;
+    if let Err(error) = &result {
+        record(
+            &app,
+            Event::error(
+                "update.check_failed",
+                "The required update check failed. Reconnect and retry before joining a room.",
+            )
+            .cause(error),
+        );
+    }
+    result
+}
+async fn check_startup_update(
     app: AppHandle,
     state: State<'_, UpdaterState>,
 ) -> Result<Option<UpdateInfo>, String> {
@@ -416,6 +540,10 @@ async fn check_for_update(
         StartupUpdate::Required(update) => return Ok(Some(UpdateInfo::from_update(update))),
         StartupUpdate::Unchecked => {}
     }
+    record(
+        &app,
+        Event::detail("update.check_started", "Checking for a desktop update."),
+    );
     let marker = app
         .path()
         .app_local_data_dir()
@@ -431,6 +559,14 @@ async fn check_for_update(
                 .and_then(|_| fs::write(&marker, &update.version))
                 .map_err(|e| format!("could not save the required update: {e}"))?;
             let info = UpdateInfo::from_update(&update);
+            record(
+                &app,
+                Event::info(
+                    "update.required",
+                    "A desktop update is required before connecting.",
+                )
+                .label("version", &info.version),
+            );
             *startup = StartupUpdate::Required(Box::new(update));
             return Ok(Some(info));
         }
@@ -440,6 +576,13 @@ async fn check_for_update(
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
                 _ => {}
             }
+            record(
+                &app,
+                Event::detail(
+                    "update.current",
+                    "The installed desktop version is current.",
+                ),
+            );
             *startup = StartupUpdate::Ready;
             return Ok(None);
         }
@@ -452,9 +595,13 @@ async fn check_for_update(
         Ok(Err(e)) => return Err(e.to_string()),
     };
     allow_offline_start(&marker, &failure)?;
-    let _ = app.emit(
-        "backend-event",
-        light_ear::core::FrontendEvent::Status(format!("update service unavailable: {failure}")),
+    record(
+        &app,
+        Event::warn(
+            "update.offline",
+            "The update service is unavailable. Offline startup is available for this launch.",
+        )
+        .cause(failure),
     );
     *startup = StartupUpdate::Ready;
     Ok(None)
@@ -481,6 +628,14 @@ async fn install_update(app: AppHandle, state: State<'_, UpdaterState>) -> Resul
     }
 
     let version = update.version.clone();
+    record(
+        &app,
+        Event::info(
+            "update.installing",
+            "Downloading and installing the desktop update.",
+        )
+        .label("version", &version),
+    );
     let _ = app.emit("updater-event", UpdaterEvent::started(version.clone()));
 
     let mut downloaded = 0_u64;
@@ -499,6 +654,10 @@ async fn install_update(app: AppHandle, state: State<'_, UpdaterState>) -> Resul
                 );
             },
             move || {
+                record(
+                    &finished_app,
+                    Event::detail("update.downloaded", "The update download finished."),
+                );
                 let _ = finished_app.emit(
                     "updater-event",
                     UpdaterEvent::finished(finished_version.clone()),
@@ -509,11 +668,28 @@ async fn install_update(app: AppHandle, state: State<'_, UpdaterState>) -> Resul
 
     match result {
         Ok(()) => {
+            record(
+                &app,
+                Event::info(
+                    "update.installed",
+                    "Update installed. Restarting light-ear.",
+                )
+                .label("version", &version),
+            );
+            app.state::<DesktopLog>().close();
             let _ = app.emit("updater-event", UpdaterEvent::installed(version));
             app.restart()
         }
         Err(err) => {
             state.installing.store(false, Ordering::SeqCst);
+            record(
+                &app,
+                Event::error(
+                    "update.install_failed",
+                    "The update could not be installed. Retry installation to continue.",
+                )
+                .cause(&err),
+            );
             let message = format!("failed to install update: {err}");
             let _ = app.emit("updater-event", UpdaterEvent::failed(message.clone()));
             Err(message)
@@ -522,8 +698,8 @@ async fn install_update(app: AppHandle, state: State<'_, UpdaterState>) -> Resul
 }
 
 #[tauri::command]
-async fn shutdown_backend(state: State<'_, BackendState>) -> Result<(), String> {
-    shutdown_backend_state(state.inner()).await;
+async fn shutdown_backend(app: AppHandle, state: State<'_, BackendState>) -> Result<(), String> {
+    shutdown_backend_state(&app, state.inner()).await;
     Ok(())
 }
 
@@ -541,10 +717,28 @@ async fn send_command(
         .map_err(|_| "backend command channel is closed".to_string())
 }
 
-async fn shutdown_backend_state(state: &BackendState) {
+async fn shutdown_backend_state(app: &AppHandle, state: &BackendState) {
     let mut commands = state.commands.lock().await;
     if let Some(sender) = commands.take() {
-        let _ = sender.send(NetworkCommand::Shutdown).await;
+        let finished = state.stopped.lock().await.take();
+        let stop = async {
+            let _ = sender.send(NetworkCommand::Shutdown).await;
+            if let Some(done) = finished {
+                let _ = done.await;
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(4), stop)
+            .await
+            .is_err()
+        {
+            record(
+                app,
+                Event::warn(
+                    "network.shutdown_timeout",
+                    "The network did not finish shutting down within four seconds.",
+                ),
+            );
+        }
     }
 }
 
@@ -571,27 +765,6 @@ fn connection_display_name(value: &str) -> Result<&str, &'static str> {
     Ok(name)
 }
 
-fn sanitize_log_filename(value: &str) -> String {
-    let mut filename = value
-        .chars()
-        .map(|ch| match ch {
-            'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' | '.' => ch,
-            _ => '-',
-        })
-        .collect::<String>();
-    while filename.contains("..") {
-        filename = filename.replace("..", ".");
-    }
-    filename = filename.trim_matches(['-', '.', '_']).to_string();
-    if filename.is_empty() {
-        filename = "light-ear-log.jsonl".to_string();
-    }
-    if !filename.ends_with(".jsonl") {
-        filename.push_str(".jsonl");
-    }
-    filename
-}
-
 fn normalize_log_export_path(mut path: PathBuf) -> PathBuf {
     if path.extension().is_none() {
         path.set_extension("jsonl");
@@ -603,10 +776,7 @@ fn normalize_log_export_path(mut path: PathBuf) -> PathBuf {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{
-        allow_offline_start, connection_display_name, normalize_log_export_path,
-        sanitize_log_filename,
-    };
+    use super::{allow_offline_start, connection_display_name, normalize_log_export_path};
 
     #[test]
     fn connection_requires_a_nonblank_display_name() {
@@ -624,22 +794,6 @@ mod tests {
         let result = allow_offline_start(&marker, "offline");
         std::fs::remove_file(marker).unwrap();
         assert!(result.unwrap_err().contains("1.2.3"));
-    }
-
-    #[test]
-    fn sanitize_log_filename_keeps_safe_jsonl_name() {
-        assert_eq!(
-            sanitize_log_filename("light-ear-log-20260613-120000.jsonl"),
-            "light-ear-log-20260613-120000.jsonl"
-        );
-    }
-
-    #[test]
-    fn sanitize_log_filename_rejects_path_segments() {
-        assert_eq!(
-            sanitize_log_filename("../some/path/light-ear-log"),
-            "some-path-light-ear-log.jsonl"
-        );
     }
 
     #[test]
@@ -681,8 +835,7 @@ fn main() {
             let window = window.clone();
             tauri::async_runtime::spawn(async move {
                 let state = app.state::<BackendState>();
-                shutdown_backend_state(state.inner()).await;
-                tokio::time::sleep(Duration::from_millis(800)).await;
+                shutdown_backend_state(&app, state.inner()).await;
                 let _ = window.close();
             });
         })
@@ -708,17 +861,30 @@ fn main() {
             move_queue_item,
             vote,
             export_status_logs,
+            launch_logs,
+            open_log_folder,
+            report_interface_issue,
             check_for_update,
             install_update,
             shutdown_backend
         ])
         .setup(|app| {
+            let events = app.handle().clone();
+            let log = DesktopLog::start(app.path().app_log_dir()?, move |record| {
+                let _ = events.emit("desktop-log", record);
+            })?;
+            app.manage(log);
             let main_window = app
                 .get_webview_window("main")
                 .ok_or_else(|| "main window was not created".to_string())?;
             main_window.set_title("light-ear")?;
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("failed to run light-ear desktop");
+        .build(tauri::generate_context!())
+        .expect("failed to build light-ear desktop")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                app.state::<DesktopLog>().close();
+            }
+        });
 }

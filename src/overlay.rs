@@ -48,6 +48,7 @@ pub(super) struct Network {
     confirmation_neighbors: [BTreeMap<String, String>; 2],
     repairs: BTreeSet<String>,
     lost: HashMap<String, Instant>,
+    reported_unreachable: BTreeSet<String>,
     quota_report: bool,
     exhausted: bool,
     reported_exhausted: bool,
@@ -141,6 +142,7 @@ impl Network {
             confirmation_neighbors: Default::default(),
             repairs: Default::default(),
             lost: Default::default(),
+            reported_unreachable: Default::default(),
             quota_report: false,
             exhausted: false,
             reported_exhausted: false,
@@ -277,13 +279,23 @@ impl Network {
             match self.inner.listen_on(circuit.clone()) {
                 Ok(listener) => {
                     reservation.listener = Some(listener);
-                    send_status(ui, format!("requesting relay reservation via {circuit}")).await;
+                    send_status(
+                        ui,
+                        Event::detail(
+                            "network.reserving",
+                            "Requesting an inbound relay reservation.",
+                        ),
+                    )
+                    .await;
                 }
                 Err(err) => {
                     reservation.retry(now);
                     send_status(
                         ui,
-                        format!("relay reservation request failed {circuit}: {err}"),
+                        Event::warn(
+                            "network.reservation_failed",
+                            "The relay reservation could not be opened. Another attempt is scheduled.")
+                            .cause(err),
                     )
                     .await;
                 }
@@ -344,6 +356,7 @@ impl Network {
     }
     pub fn change_room(&mut self, room: Option<String>) {
         self.room = room;
+        self.reported_unreachable.clear();
         self.room_received.clear();
         self.published_bytes = [0; 2];
         self.missed_total = 0;
@@ -506,8 +519,9 @@ impl Network {
         self.maintain_reservations(now, ui).await;
         self.refresh_presence(now, &local);
         self.apply_directory(now, &local, ui).await;
+        self.report_room_reachability(ui).await;
         self.publish_metrics(now, ui).await;
-        self.check_handoffs(now, &local);
+        self.check_handoffs(now, &local, ui).await;
         self.try_introduction(now);
         self.repair_circuit(now, &local, ui).await;
         self.sample_delivery(now, &local);
@@ -585,7 +599,20 @@ impl Network {
             if next.constrained != self.plan.constrained && next.constrained {
                 send_status(
                     ui,
-                    "single peer bridge detected; searching for another path".into(),
+                    Event::warn(
+                        "network.bridge",
+                        "Room delivery depends on a single bridge. Looking for an independent route."),
+                )
+                .await;
+            }
+            if self.plan.constrained && !next.constrained && !next.reachable.is_empty() {
+                send_status(
+                    ui,
+                    Event::info(
+                        "network.bridge_cleared",
+                        "The current forwarding graph no longer has a single bridge.",
+                    )
+                    .recovers("network.bridge"),
                 )
                 .await;
             }
@@ -597,7 +624,21 @@ impl Network {
             if over && !self.quota_report {
                 send_status(
                     ui,
-                    "forwarding slots full; some rooms need another path".into(),
+                    Event::warn(
+                        "network.forwarding_full",
+                        "Forwarding slots are full. Some rooms need another path.",
+                    ),
+                )
+                .await;
+            }
+            if !over && self.quota_report {
+                send_status(
+                    ui,
+                    Event::info(
+                        "network.forwarding_available",
+                        "Forwarding capacity is available again.",
+                    )
+                    .recovers("network.forwarding_full"),
                 )
                 .await;
             }
@@ -630,6 +671,61 @@ impl Network {
             let _ = ui.send(UiEvent::PeerCount(n)).await;
         }
     }
+    async fn report_room_reachability(&mut self, ui: &mpsc::Sender<UiEvent>) {
+        let Some(room) = self.room.as_deref() else {
+            return;
+        };
+        if self.lost.is_empty() && self.reported_unreachable.is_empty() {
+            return;
+        }
+        let in_room = |peer: &String| {
+            self.directory
+                .records
+                .get(peer)
+                .is_some_and(|r| r.record.room.as_deref() == Some(room))
+        };
+        let unavailable: BTreeSet<_> = self
+            .lost
+            .keys()
+            .filter(|p| in_room(p) && self.lost_member(p))
+            .cloned()
+            .collect();
+        for peer in unavailable.difference(&self.reported_unreachable) {
+            send_status(
+                ui,
+                Event::warn(
+                    "network.member_unreachable",
+                    "A room member has no known route. Direct and relay recovery will continue.",
+                )
+                .reference("peer", peer)
+                .label("room", room),
+            )
+            .await;
+        }
+        for peer in self.reported_unreachable.difference(&unavailable) {
+            let event = if in_room(peer) {
+                Event::info(
+                    "network.member_reachable",
+                    "A route to the room member is available again.",
+                )
+            } else {
+                Event::info(
+                    "network.membership_ended",
+                    "The unreachable peer’s signed room membership ended.",
+                )
+            };
+            send_status(
+                ui,
+                event
+                    .reference("peer", peer)
+                    .label("room", room)
+                    .recovers("network.member_unreachable"),
+            )
+            .await;
+        }
+        self.reported_unreachable = unavailable;
+    }
+
     fn observe_partition(&mut self, reachable: &BTreeSet<String>, now: Instant) {
         let members = self.members();
         for p in self.plan.reachable.union(&members) {
@@ -651,12 +747,7 @@ impl Network {
             if self.reported_exhausted != self.exhausted {
                 send_status(
                     ui,
-                    if self.exhausted {
-                        "transit upload budget exhausted; repairing room delivery"
-                    } else {
-                        "transit upload capacity recovered"
-                    }
-                    .into(),
+                    if self.exhausted { Event::warn("network.transit_full","The transit upload limit was reached. Looking for another forwarding path.") } else { Event::info("network.transit_recovered","Transit upload capacity recovered.").recovers("network.transit_full") },
                 )
                 .await;
                 self.announce = true;
@@ -693,7 +784,7 @@ impl Network {
             })
         })
     }
-    fn check_handoffs(&mut self, now: Instant, local: &str) {
+    async fn check_handoffs(&mut self, now: Instant, local: &str, ui: &mpsc::Sender<UiEvent>) {
         let check = directory::room_topic(directory::ROUTE_PROBE);
         if self.repair_probe.is_none() {
             for i in 0..2 {
@@ -753,8 +844,19 @@ impl Network {
                                 .filter(|(_, v)| !v.0)
                                 .map(|(id, _)| *id)
                                 .collect::<Vec<_>>();
-                            for id in circuits {
-                                self.close_connection(id);
+                            let released = circuits
+                                .into_iter()
+                                .filter(|id| self.close_connection(*id))
+                                .count();
+                            if released > 0 {
+                                send_status(
+                                    ui,
+                                    Event::info(
+                                        "network.handoff_verified",
+                                        "A multi-hop peer path delivered room traffic. Releasing the fallback circuit.")
+                                        .reference("peer",p)
+                                        .field("closed_circuits",released),
+                                ).await;
                             }
                         }
                     }
@@ -777,8 +879,21 @@ impl Network {
                 .iter()
                 .filter_map(|(id, (direct, _))| (!direct).then_some(*id))
                 .collect::<Vec<_>>();
-            for id in ids {
-                self.close_connection(id);
+            let released = ids
+                .into_iter()
+                .filter(|id| self.close_connection(*id))
+                .count();
+            if released > 0 {
+                send_status(
+                    ui,
+                    Event::info(
+                        "network.handoff_verified",
+                        "Peer delivery was verified. Releasing the fallback relay circuit.",
+                    )
+                    .reference("peer", p)
+                    .field("closed_circuits", released),
+                )
+                .await;
             }
         }
     }
@@ -873,12 +988,25 @@ impl Network {
                     Ok(()) => {
                         send_status(
                             ui,
-                            format!("requesting relay circuit to recover peer {peer}"),
+                            Event::warn(
+                                "network.relay_repair",
+                                "Requesting a relay circuit to restore a peer connection.",
+                            )
+                            .reference("peer", peer),
                         )
                         .await
                     }
                     Err(err) => {
-                        send_status(ui, format!("relay repair dial to {peer} failed: {err}")).await
+                        send_status(
+                            ui,
+                            Event::warn(
+                                "network.repair_failed",
+                                "Could not open a recovery circuit. Relay repair will retry.",
+                            )
+                            .reference("peer", peer)
+                            .cause(err),
+                        )
+                        .await
                     }
                 }
             }

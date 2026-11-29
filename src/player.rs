@@ -221,7 +221,7 @@ pub enum AudioPlayerEvent {
         operation_id: Option<String>,
         session_id: String,
         track_id: String,
-        message: String,
+        event: crate::diagnostics::Event,
     },
     OutputDeviceError {
         error: String,
@@ -972,20 +972,67 @@ pub struct OutputDevice {
     is_default: bool,
 }
 
+fn output_device_label(description: &cpal::DeviceDescription) -> String {
+    // WASAPI puts the Windows Sound friendly name on the first extended line.
+    // ALSA uses its first line for the endpoint and subsequent lines for the port.
+    let mut lines = description
+        .extended()
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let name = lines.next().unwrap_or(description.name()).trim();
+    let name = if name.is_empty() {
+        "Audio output"
+    } else {
+        name
+    };
+    let normalized = name.to_lowercase();
+    let detail = lines
+        .chain(description.driver())
+        .chain(description.manufacturer())
+        .map(str::trim)
+        .find(|s| !s.is_empty() && !normalized.contains(&s.to_lowercase()));
+    match detail {
+        Some(detail) => format!("{name} ({detail})"),
+        None => name.to_owned(),
+    }
+}
+
+fn distinguish_output_devices(devices: &mut [OutputDevice]) {
+    devices.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+    let original_names: HashSet<_> = devices.iter().map(|d| d.name.clone()).collect();
+    for group in devices.chunk_by_mut(|a, b| a.name == b.name) {
+        if group.len() > 1 {
+            let name = group[0].name.clone();
+            let labels = (1..)
+                .map(|n| format!("{name} #{n}"))
+                .filter(|s| !original_names.contains(s));
+            for (device, label) in group.iter_mut().zip(labels) {
+                device.name = label;
+            }
+        }
+    }
+}
+
 pub fn list_output_devices() -> Result<Vec<OutputDevice>> {
     let default_id = default_output_device_id();
-    Ok(cpal::default_host()
+    let mut devices = cpal::default_host()
         .output_devices()?
         .filter_map(|d| {
             let id = d.id().ok()?.to_string();
-            let name = d.description().ok()?.name().to_owned();
+            let name = d
+                .description()
+                .map(|info| output_device_label(&info))
+                .unwrap_or_else(|_| "Audio output".to_owned());
             Some(OutputDevice {
                 is_default: Some(&id) == default_id.as_ref(),
                 id,
                 name,
             })
         })
-        .collect())
+        .collect::<Vec<_>>();
+    distinguish_output_devices(&mut devices);
+    Ok(devices)
 }
 
 fn find_device(id: &str) -> Option<cpal::Device> {
@@ -1271,14 +1318,6 @@ fn media_range_retry_delay(
 fn transient_range_retry_delay(attempt: usize) -> Duration {
     let multiplier = 1_u64 << attempt.min(4);
     Duration::from_millis(STREAM_TRANSIENT_RETRY_BASE_MS.saturating_mul(multiplier))
-}
-
-fn describe_retry_delay(delay: Duration) -> String {
-    if delay.as_secs() > 0 && delay.subsec_millis() == 0 {
-        format!("{}s", delay.as_secs())
-    } else {
-        format!("{}ms", delay.as_millis())
-    }
 }
 
 fn should_full_fetch_missing_metadata(
@@ -2691,7 +2730,23 @@ async fn fetch_full_media_with_retry(
         }
 
         match media_cache::fetch_full_media_bytes(client, track, total).await {
-            Ok(result) => return Ok(result),
+            Ok(result) => {
+                if attempt > 0 {
+                    send_download_event(
+                        event_tx,
+                        operation_id,
+                        session_id,
+                        &track.track_id,
+                        crate::diagnostics::Event::info(
+                            "media.download_recovered",
+                            "The media server supplied the requested audio after retrying.",
+                        )
+                        .field("retries", attempt)
+                        .recovers("media.range_retry"),
+                    );
+                }
+                return Ok(result);
+            }
             Err(err) => {
                 let Some(delay) = media_range_retry_delay(&err, attempt) else {
                     return Err(anyhow::Error::from(err)).context("failed to download full media");
@@ -2729,7 +2784,23 @@ async fn probe_stream_range_with_retry(
         }
 
         match media_cache::probe_range_support(client, track).await {
-            Ok(result) => return Ok(result),
+            Ok(result) => {
+                if attempt > 0 {
+                    send_download_event(
+                        event_tx,
+                        operation_id,
+                        session_id,
+                        &track.track_id,
+                        crate::diagnostics::Event::info(
+                            "media.download_recovered",
+                            "The media server supplied the requested audio after retrying.",
+                        )
+                        .field("retries", attempt)
+                        .recovers("media.range_retry"),
+                    );
+                }
+                return Ok(result);
+            }
             Err(err) => {
                 let Some(delay) = media_range_retry_delay(&err, attempt) else {
                     return Err(anyhow::Error::from(err)).context("failed to probe media range");
@@ -2768,7 +2839,23 @@ async fn fetch_stream_range_with_retry(
         }
 
         match media_cache::fetch_range_bytes(client, track, range).await {
-            Ok(result) => return Ok(result),
+            Ok(result) => {
+                if attempt > 0 {
+                    send_download_event(
+                        event_tx,
+                        operation_id,
+                        session_id,
+                        &track.track_id,
+                        crate::diagnostics::Event::info(
+                            "media.download_recovered",
+                            "The media server supplied the requested audio after retrying.",
+                        )
+                        .field("retries", attempt)
+                        .recovers("media.range_retry"),
+                    );
+                }
+                return Ok(result);
+            }
             Err(err) => {
                 let Some(delay) = media_range_retry_delay(&err, attempt) else {
                     return Err(anyhow::Error::from(err)).with_context(|| {
@@ -2805,30 +2892,35 @@ fn send_media_retry_status(
     error: &media_cache::MediaRangeError,
     delay: Duration,
 ) {
-    let status = error
-        .status()
-        .map(|status| format!("HTTP {status}"))
-        .unwrap_or_else(|| "transport error".to_string());
-    let message = format!(
-        "media range {} {status}; retrying in {}",
-        error.range(),
-        describe_retry_delay(delay)
-    );
-    send_download_status(event_tx, operation_id, session_id, track_id, message);
+    let range = error
+        .range()
+        .strip_prefix("bytes=")
+        .and_then(|range| range.split_once('-'))
+        .and_then(|(start, end)| Some((start.parse::<u64>().ok()?, end.parse::<u64>().ok()?)));
+    let mut event = crate::diagnostics::Event::warn(
+        "media.range_retry",
+        "The media server did not deliver the requested audio. Retrying.",
+    )
+    .field("http_status", error.status().map(|s| s.as_u16()))
+    .field("retry_ms", delay.as_millis() as u64);
+    if let Some((start, end)) = range {
+        event = event.field("start_byte", start).field("end_byte", end);
+    }
+    send_download_event(event_tx, operation_id, session_id, track_id, event);
 }
 
-fn send_download_status(
+fn send_download_event(
     event_tx: &mpsc::UnboundedSender<AudioPlayerEvent>,
     operation_id: Option<&str>,
     session_id: &str,
     track_id: &str,
-    message: String,
+    event: crate::diagnostics::Event,
 ) {
     let _ = event_tx.send(AudioPlayerEvent::DownloadStatus {
         operation_id: operation_id.map(str::to_string),
         session_id: session_id.to_string(),
         track_id: track_id.to_string(),
-        message,
+        event,
     });
 }
 
@@ -3709,11 +3801,25 @@ pub(crate) mod tests {
     // Original FFmpeg sine fixtures: 317 Hz, 16 kHz mono, ten seconds.
     // The MP3 has no Xing header, and the M4A has a trailing movie header.
     #[test]
-    fn original_codec_pieces_decode_like_the_file_at_start_and_seek() {
+    fn mislabeled_local_audio_decodes_like_the_original_at_start_and_seek() {
         use crate::local_audio::{PIECE, Source as AudioSource};
-        for ext in ["mp3", "flac", "m4a"] {
-            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join(format!("src/local_audio/fixtures/tone.{ext}"));
+        let dir = tempfile::tempdir().unwrap();
+        let fixtures =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/local_audio/fixtures");
+        let wav = crate::local_audio::tests::wav(10);
+        for (ext, filename) in [
+            ("m4a", "tone.mp3"),
+            ("mp3", "tone.flac"),
+            ("flac", "tone"),
+            ("wav", "tone.bin"),
+        ] {
+            let path = dir.path().join(filename);
+            let original = if ext == "wav" {
+                wav.path().to_owned()
+            } else {
+                fixtures.join(format!("tone.{ext}"))
+            };
+            std::fs::copy(original, &path).unwrap();
             let (d, s) = AudioSource::import(
                 &path,
                 "test".into(),
@@ -3722,6 +3828,12 @@ pub(crate) mod tests {
                 |_| {},
             )
             .unwrap();
+            assert_eq!(d.info.format, ext);
+            assert!(d.valid("test"));
+            assert_eq!(
+                !d.info.seek_points.is_empty(),
+                matches!(ext, "mp3" | "flac")
+            );
             let mut store = crate::local_audio::Store::default();
             store.source(&d, s);
             let reference = decode_audio(std::fs::read(&path).unwrap().into()).unwrap();
@@ -4211,6 +4323,52 @@ pub(crate) mod tests {
         assert_eq!(
             bytes.read_at(1_000, &mut buf, &DecodeToken::new()).unwrap(),
             0
+        );
+    }
+
+    #[test]
+    fn output_device_labels_use_the_friendly_name_and_available_hardware_detail() {
+        use cpal::DeviceDescriptionBuilder;
+        let speakers = DeviceDescriptionBuilder::new("扬声器")
+            .driver("Realtek(R) Audio")
+            .add_extended_line("扬声器 (Realtek(R) Audio)")
+            .build();
+        let usb = DeviceDescriptionBuilder::new("扬声器")
+            .driver("USB DAC")
+            .build();
+        let alsa = DeviceDescriptionBuilder::new("HDA Intel PCH")
+            .driver("front:CARD=PCH,DEV=0")
+            .extended(vec!["HDA Intel PCH".into(), "Front speakers".into()])
+            .build();
+        assert_eq!(output_device_label(&speakers), "扬声器 (Realtek(R) Audio)");
+        assert_eq!(output_device_label(&usb), "扬声器 (USB DAC)");
+        assert_eq!(output_device_label(&alsa), "HDA Intel PCH (Front speakers)");
+        assert_eq!(
+            output_device_label(&DeviceDescriptionBuilder::new("Studio Display").build()),
+            "Studio Display"
+        );
+    }
+
+    #[test]
+    fn output_device_labels_distinguish_identical_endpoints_in_id_order() {
+        let device = |id: &str, name: &str| OutputDevice {
+            id: id.into(),
+            name: name.into(),
+            is_default: id == "b",
+        };
+        let mut devices = [
+            device("b", "Speakers"),
+            device("c", "Speakers #1"),
+            device("a", "Speakers"),
+        ];
+        distinguish_output_devices(&mut devices);
+        assert_eq!(
+            devices.map(|d| (d.id, d.name, d.is_default)),
+            [
+                ("a".into(), "Speakers #2".into(), false),
+                ("b".into(), "Speakers #3".into(), true),
+                ("c".into(), "Speakers #1".into(), false),
+            ]
         );
     }
 

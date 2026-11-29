@@ -39,7 +39,6 @@ export default function SettingsDialog({ section, onSelect, onClose, room, invok
         {section === "logs" && children}
       </section>
     </div>
-    <footer className="settings-credit">App icon by ChatGPT</footer>
   </dialog>;
 }
 

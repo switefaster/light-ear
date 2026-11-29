@@ -102,6 +102,26 @@ fn disk_eviction_protects_verified_active_window() {
     assert!(cache.used <= limit);
 }
 #[test]
+fn an_audio_suffix_cannot_override_unsupported_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("track.mp3");
+    let key = identity::Keypair::generate_ed25519();
+    let canceled = Arc::new(AtomicBool::new(false));
+    let import = || Source::import(&path, "music".into(), &key, canceled.clone(), |_| {});
+    std::fs::write(&path, b"some text with an audio filename").unwrap();
+    assert!(
+        import()
+            .unwrap_err()
+            .to_string()
+            .contains("could not identify audio")
+    );
+
+    // MPEG-4 AAC-LC ADTS frame headers, not an ISO MP4 container.
+    std::fs::write(&path, [0xff, 0xf1, 0x50, 0x80, 1, 0x1f, 0xfc, 0].repeat(4)).unwrap();
+    assert!(import().unwrap_err().to_string().contains("raw ADTS AAC"));
+}
+
+#[test]
 fn canceled_import_produces_no_source() {
     let f = wav(4);
     assert!(

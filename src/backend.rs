@@ -3,6 +3,8 @@ mod observed_gossip;
 use observed_gossip::Observed;
 #[path = "overlay.rs"]
 mod overlay;
+use crate::core::format_duration_ms as display_position;
+use crate::diagnostics::{Event, safe_label};
 use crate::directory;
 use overlay::Network;
 use std::{
@@ -385,7 +387,15 @@ async fn run_network_with_output(
     {
         Ok(player) => player,
         Err(err) => {
-            send_status(&ui, format!("audio output unavailable: {err:#}")).await;
+            send_status(
+                &ui,
+                Event::warn(
+                    "output.unavailable",
+                    "Local audio output is unavailable. Playback on this device will retry.",
+                )
+                .cause(&err),
+            )
+            .await;
             None
         }
     };
@@ -468,6 +478,22 @@ async fn run_network_with_output(
         .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(SWARM_IDLE_CONNECTION_TIMEOUT))
         .build();
 
+    send_status(
+        &ui,
+        Event::info("network.started", "Peer discovery started."),
+    )
+    .await;
+    if let Some(room) = initial_room.as_deref() {
+        send_status(
+            &ui,
+            Event::info(
+                "network.room_joined",
+                format!("Joined room “{}”.", safe_label(room)),
+            )
+            .label("room", room),
+        )
+        .await;
+    }
     let mut swarm = Network::new(swarm, key, initial_room);
     local_media.pieces = Some(swarm.media.client.clone());
     let mut imports: HashMap<String, ImportGuard> = HashMap::new();
@@ -477,7 +503,14 @@ async fn run_network_with_output(
         if let Some(id) = swarm.remember_relay(endpoint.clone(), true) {
             rendezvous_nodes.insert(id);
         } else {
-            send_status(&ui, format!("invalid relay endpoint {endpoint}: expected a server address ending in its /p2p peer ID")).await;
+            send_status(
+                &ui,
+                Event::warn(
+                    "network.invalid_relay",
+                    "A configured relay address is missing its server peer ID.",
+                ),
+            )
+            .await;
         }
     }
     for addr in &config.peer {
@@ -511,8 +544,24 @@ async fn run_network_with_output(
 
     for addr in listen_addrs {
         match swarm.listen_on(addr.clone()) {
-            Ok(_) => send_status(&ui, format!("listening requested on {addr}")).await,
-            Err(err) => send_status(&ui, format!("listen failed on {addr}: {err}")).await,
+            Ok(_) => {
+                send_status(
+                    &ui,
+                    Event::detail("network.listen_requested", "Requested a network listener."),
+                )
+                .await
+            }
+            Err(err) => {
+                send_status(
+                    &ui,
+                    Event::warn(
+                        "network.listen_failed",
+                        "A network listener could not start.",
+                    )
+                    .cause(&err),
+                )
+                .await
+            }
         }
     }
 
@@ -526,15 +575,31 @@ async fn run_network_with_output(
             continue;
         }
         match swarm.dial(peer.clone()) {
-            Ok(_) => send_status(&ui, format!("dialing peer {peer}")).await,
-            Err(err) => send_status(&ui, format!("peer dial failed {peer}: {err}")).await,
+            Ok(_) => {
+                send_status(
+                    &ui,
+                    Event::detail("network.seed_dial", "Connecting to a configured peer."),
+                )
+                .await
+            }
+            Err(err) => {
+                send_status(
+                    &ui,
+                    Event::warn(
+                        "network.seed_failed",
+                        "Could not connect to a configured peer.",
+                    )
+                    .cause(&err),
+                )
+                .await
+            }
         }
     }
 
     loop {
         let media_wake = swarm.media.client.wake.clone();
         tokio::select! {
-            _ = transfer_tick.tick(), if swarm.media.busy() => swarm.media_tick(&ui),
+            _ = transfer_tick.tick(), if swarm.media.busy() => swarm.media_tick(&ui).await,
             _ = media_wake.notified() => {
                 reconcile_media_references(&mut swarm, &music, &buffer_coordinator);
                 while let Ok(need) = swarm.media.needs.try_recv() {
@@ -551,6 +616,13 @@ async fn run_network_with_output(
                         && swarm.elected_after_loss(&op.state.leader_peer_id)
                 }) && let Some(mut item) = queue_item_from_playback_state(&old.state)
                 {
+                    send_status(
+                        &ui,
+                        Event::info(
+                            "playback.leader_changed",
+                            "The previous coordinator left. This peer is taking over the pending preparation.")
+                            .reference("operation",&old.operation_id),
+                    ).await;
                     if let Some(id) = old.queue_item_id {
                         item.item_id = id;
                     }
@@ -579,6 +651,13 @@ async fn run_network_with_output(
                         && swarm.elected_after_loss(&s.leader_peer_id)
                 }) && !buffer_coordinator.is_active()
                 {
+                    send_status(
+                        &ui,
+                        Event::info(
+                            "playback.leader_changed",
+                            "The previous coordinator left. This peer is continuing the local track at the current position.")
+                            .reference("session",&state.session_id),
+                    ).await;
                     state.leader_peer_id = local_peer_id.to_string();
                     state.state_version = state
                         .state_version
@@ -604,6 +683,15 @@ async fn run_network_with_output(
                     let departed = operation.expected_peers.iter()
                         .filter(|peer| swarm.lost_member(peer)).cloned().collect::<Vec<_>>();
                     for peer in departed {
+                        let message=if swarm.members().contains(&peer) {"A room member is unreachable after route repair. Updating the readiness count."}
+                            else {"A listener left the room membership during preparation. Updating the readiness count."};
+                        send_status(
+                            &ui,
+                            Event::info(
+                                "playback.member_unavailable",
+                                message)
+                                .reference("peer",&peer),
+                        ).await;
                         music.remove_pending_peer(&peer);
                         buffer_coordinator.remove_expected_peer(&peer, Instant::now());
                     }
@@ -628,6 +716,15 @@ async fn run_network_with_output(
                     Ok((track, imported)) => {
                         if let Some(source)=imported {
                             let d=track.local_audio.as_ref().expect("import descriptor");
+                            send_status(
+                                &ui,
+                                Event::detail(
+                                    "media.import_finished",
+                                    "Local audio was verified and indexed for sharing.")
+                                    .label("track",&d.info.title)
+                                    .label("format",&d.info.format)
+                                    .field("bytes",d.info.length),
+                            ).await;
                             swarm.media.register_source(d.clone(),source);
                         }
                         local_media.remember(&track);
@@ -637,8 +734,8 @@ async fn run_network_with_output(
                             requested_by: local_peer_id.to_string(),
                             added_at_micros: current_timestamp_micros(),
                         };
-                        let title = item.track.title.clone();
-                        let index = music.append_queue_item(item);
+                        let added = Event::queued(&item.track.title, &item.item_id, music.queue.len() + 1);
+                        music.append_queue_item(item);
                         let targets = PublishTargets {
                             rendezvous_nodes: &rendezvous_nodes,
                         };
@@ -650,7 +747,7 @@ async fn run_network_with_output(
                             local_peer_id,
                         )?;
                         send_queue_view(&ui, local_peer_id, &music).await;
-                        send_status(&ui, format!("queued #{}, {title}", index + 1)).await;
+                        send_status(&ui, added).await;
                         start_next_if_idle(
                             &mut music,
                             &mut audio_player,
@@ -667,7 +764,13 @@ async fn run_network_with_output(
                         .await?;
                     }
                     Err(err) => {
-                        send_status(&ui, format!("could not queue audio: {err:#}")).await;
+                        send_status(
+                            &ui,
+                            Event::error(
+                                "queue.add_failed",
+                                "Could not add the audio to the queue.")
+                                .cause(format!("{err:#}")),
+                        ).await;
                     }
                 }
             },
@@ -688,7 +791,12 @@ async fn run_network_with_output(
                     let next = match command {
                         NetworkCommand::JoinRoom(room) if directory::valid_room(&room) => Some(room),
                         NetworkCommand::JoinRoom(_) => {
-                            send_status(&ui, "invalid room name".into()).await;
+                            send_status(
+                                &ui,
+                                Event::warn(
+                                    "network.invalid_room",
+                                    "Enter a valid room name before joining."),
+                            ).await;
                             continue;
                         }
                         _ => None,
@@ -717,6 +825,24 @@ async fn run_network_with_output(
                     sync_announcements = SyncAnnouncementState::default();
                     local_joined_at = current_timestamp_micros();
                     topic = directory::room_topic(next.as_deref().unwrap_or(""));
+                    if let Some(old) = swarm.room.as_deref() {
+                        send_status(
+                            &ui,
+                            Event::info(
+                                "network.room_left",
+                                format!("Left room “{}”.",safe_label(old)))
+                                .label("room",old),
+                        ).await;
+                    }
+                    if let Some(room) = next.as_deref() {
+                        send_status(
+                            &ui,
+                            Event::info(
+                                "network.room_joined",
+                                format!("Joined room “{}”.",safe_label(room)))
+                                .label("room",room),
+                        ).await;
+                    }
                     swarm.change_room(next);
                     swarm.tick(&ui).await;
                     connections.reset_room_subscriptions();
@@ -748,13 +874,31 @@ async fn run_network_with_output(
                         }
                         None => Err(anyhow!("audio output is disabled")),
                     };
+                    match &result {
+                        Ok(()) => send_status(&ui,Event::info("output.selected","The selected audio output is ready.").recovers("output.selection_failed")).await,
+                        Err(err) => send_status(&ui,Event::warn("output.selection_failed","Could not open the selected audio output. Select another device in Settings.").cause(err)).await,
+                    }
                     let _ = reply.send(result.map_err(|e| format!("{e:#}")));
                 }
                 Some(NetworkCommand::CancelImport(id)) => {
-                    if let Some(flag)=imports.get(&id){flag.0.store(true,Ordering::Relaxed);}
+                    if let Some(flag) = imports.get(&id) {
+                        flag.0.store(true, Ordering::Relaxed);
+                        send_status(
+                            &ui,
+                            Event::info(
+                                "media.import_canceled",
+                                "Canceled the local audio import.")
+                                .reference("operation",&id),
+                        ).await;
+                    }
                 }
                 Some(ref cmd) if swarm.room.is_none() && !matches!(cmd, NetworkCommand::Shutdown | NetworkCommand::SetVolume(_)) => {
-                    send_status(&ui, "join a room first".into()).await;
+                    send_status(
+                        &ui,
+                        Event::warn(
+                            "network.room_required",
+                            "Join a room to use this control."),
+                    ).await;
                 }
                 Some(NetworkCommand::Chat(text)) => {
                     let sent_at = current_timestamp_micros();
@@ -790,13 +934,29 @@ async fn run_network_with_output(
                     match publish_chat_wire(&mut swarm, &topic, &targets, &msg) {
                         Ok(RoomPublishOutcome::Published) => {}
                         Ok(RoomPublishOutcome::NoSubscribers) => {
-                            send_status(&ui, "gossipsub publish failed: no peers subscribed to the room topic".to_string()).await;
+                            send_status(
+                                &ui,
+                                Event::warn(
+                                    "network.chat_no_route",
+                                    "The message is saved locally. No peer is subscribed to receive it yet."),
+                            ).await;
                         }
                         Ok(RoomPublishOutcome::Congested) => {
-                            send_status(&ui, "gossipsub publish delayed: peer queues are full".to_string()).await;
+                            send_status(
+                                &ui,
+                                Event::warn(
+                                    "network.chat_congested",
+                                    "The message is saved locally. Peer queues are full and history will sync later."),
+                            ).await;
                         }
                         Err(err) => {
-                            send_status(&ui, format!("publish failed: {err}")).await;
+                            send_status(
+                                &ui,
+                                Event::error(
+                                    "network.chat_failed",
+                                    "The message is saved locally. Publishing it to the room failed.")
+                                    .cause(&err),
+                            ).await;
                         }
                     }
                 }
@@ -821,6 +981,14 @@ async fn run_network_with_output(
                             finished: false,
                         })
                         .await;
+                    send_status(
+                        &ui,
+                        Event::detail(
+                            "media.import_started",
+                            "Indexing a local audio file.")
+                            .reference("operation",&id)
+                            .label("track",&title),
+                    ).await;
                     let import_id = id.clone();
                     let task = tokio::task::spawn_blocking(move || {
                         let result =
@@ -849,17 +1017,28 @@ async fn run_network_with_output(
                     part,
                     position: _,
                 }) => {
-                    send_status(&ui, format!("resolving bilibili {bvid} part {part}")).await;
+                    send_status(
+                        &ui,
+                        Event::detail(
+                            "media.resolving",
+                            "Looking up audio on Bilibili.")
+                            .field("part",part),
+                    ).await;
                     let client = http_client.clone();
                     pending_tracks.push_back(async move { (None,bilibili::resolve_track(&client, &bvid, part.saturating_sub(1)).await.map(|t|(t,None))) }.boxed());
                 }
                 Some(NetworkCommand::ShowQueue) => {
                     send_queue_view(&ui, local_peer_id, &music).await;
-                    send_queue_status(&ui, music.playback_state(), &music.queue, buffer_coordinator.active()).await;
+
                 }
                 Some(NetworkCommand::Pause) => {
                     if !music.has_track() {
-                        send_status(&ui, "no active playback".to_string()).await;
+                        send_status(
+                            &ui,
+                            Event::warn(
+                                "playback.idle",
+                                "This control needs an active track."),
+                        ).await;
                     } else {
                         let targets = PublishTargets {
                             rendezvous_nodes: &rendezvous_nodes,
@@ -887,7 +1066,12 @@ async fn run_network_with_output(
                 }
                 Some(NetworkCommand::Resume) => {
                     if !music.has_track() {
-                        send_status(&ui, "no active playback".to_string()).await;
+                        send_status(
+                            &ui,
+                            Event::warn(
+                                "playback.idle",
+                                "This control needs an active track."),
+                        ).await;
                     } else {
                         let targets = PublishTargets {
                             rendezvous_nodes: &rendezvous_nodes,
@@ -915,7 +1099,12 @@ async fn run_network_with_output(
                 }
                 Some(NetworkCommand::Seek(position_ms)) => {
                     if !music.has_track() {
-                        send_status(&ui, "no active playback".to_string()).await;
+                        send_status(
+                            &ui,
+                            Event::warn(
+                                "playback.idle",
+                                "This control needs an active track."),
+                        ).await;
                     } else {
                         let now = current_timestamp_micros();
                         let targets = PublishTargets {
@@ -986,11 +1175,16 @@ async fn run_network_with_output(
                     if let Some(player) = audio_player.as_mut() {
                         player.set_volume(percent, current_timestamp_micros())?;
                     }
-                    send_status(&ui, format!("local volume set to {percent}%")).await;
+
                 }
                 Some(NetworkCommand::Skip) => {
                     if !music.has_track() {
-                        send_status(&ui, "no active playback".to_string()).await;
+                        send_status(
+                            &ui,
+                            Event::warn(
+                                "playback.idle",
+                                "This control needs an active track."),
+                        ).await;
                     } else {
                         let targets = PublishTargets {
                             rendezvous_nodes: &rendezvous_nodes,
@@ -1019,10 +1213,20 @@ async fn run_network_with_output(
                 Some(NetworkCommand::RemoveQueueItem { index, item_id }) => {
                     match queue_item_at(&music.queue, index) {
                         Some(item) if item_id.as_ref().is_some_and(|id| id != &item.item_id) => {
-                            send_status(&ui, "queue changed before removal; select the song again".into()).await;
+                            send_status(
+                                &ui,
+                                Event::warn(
+                                    "queue.changed",
+                                    "The queue changed before removal. Select the song again."),
+                            ).await;
                         }
                         Some(item) if buffer_coordinator.active().and_then(|op| op.queue_item_id.as_ref()) == Some(&item.item_id) => {
-                            send_status(&ui, "this song is already preparing".into()).await;
+                            send_status(
+                                &ui,
+                                Event::warn(
+                                    "queue.reserved",
+                                    "This song is already preparing for playback."),
+                            ).await;
                         }
                         Some(item) if item.requested_by == local_peer_id.to_string() =>
                         {
@@ -1039,7 +1243,13 @@ async fn run_network_with_output(
                                 local_peer_id,
                             )?;
                             send_queue_view(&ui, local_peer_id, &music).await;
-                            send_status(&ui, format!("removed #{index}: {title}")).await;
+                            send_status(
+                                &ui,
+                                Event::info(
+                                    "queue.removed",
+                                    format!("Removed “{}” from the queue.",safe_label(&title)))
+                                    .field("position",index),
+                            ).await;
                         }
                         Some(item) => {
                             let targets = PublishTargets {
@@ -1067,7 +1277,7 @@ async fn run_network_with_output(
                             )
                             .await?;
                         }
-                        None => send_status(&ui, format!("queue item #{index} does not exist")).await,
+                        None => send_status(&ui, Event::warn("queue.missing","The selected song is no longer in the queue.")).await,
                     }
                 }
                 Some(NetworkCommand::MoveQueueItem { from, to }) => {
@@ -1099,7 +1309,7 @@ async fn run_network_with_output(
                             )
                             .await?;
                         }
-                        None => send_status(&ui, format!("queue item #{from} does not exist")).await,
+                        None => send_status(&ui, Event::warn("queue.missing","The selected song is no longer in the queue.")).await,
                     }
                 }
                 Some(NetworkCommand::Vote(approve)) => {
@@ -1151,7 +1361,7 @@ async fn run_network_with_output(
                 while let Ok(need) = swarm.media.needs.try_recv() {
                     swarm.media_need(need);
                 }
-                swarm.media_tick(&ui);
+                swarm.media_tick(&ui).await;
                 if let Some(player) = audio_player.as_mut() {
                     let playing_session = music.playback_state()
                         .filter(|s| s.playing && !buffer_coordinator.is_active() && swarm.room.is_some())
@@ -1188,7 +1398,13 @@ async fn run_network_with_output(
                                 {
                                     continue;
                                 }
-                                send_status(&ui, format!("playback sync failed after audio output recovery: {err:#}")).await;
+                                send_status(
+                                    &ui,
+                                    Event::error(
+                                        "playback.sync_failed",
+                                        "Could not synchronize local playback with the room.")
+                                        .cause(&err),
+                                ).await;
                             }
                         }
                     }
@@ -1218,11 +1434,23 @@ async fn run_network_with_output(
                 )
                 .await
                 {
-                    send_status(&ui, format!("audio stream event failed: {err:#}")).await;
+                    send_status(
+                        &ui,
+                        Event::error(
+                            "playback.event_failed",
+                            "Could not apply an audio player event.")
+                            .cause(&err),
+                    ).await;
                 }
 
                 if let Some(vote) = music.take_timed_out_vote(Instant::now()) {
-                    send_status(&ui, format!("vote {} timed out", vote.proposal.vote_id)).await;
+                    send_status(
+                        &ui,
+                        Event::info(
+                            "vote.expired",
+                            "The vote expired before reaching a majority.")
+                            .reference("vote",&vote.proposal.vote_id),
+                    ).await;
                     send_vote_view(
                         &ui,
                         &music,
@@ -1250,7 +1478,13 @@ async fn run_network_with_output(
                 )
                 .await
                 {
-                    send_status(&ui, format!("vote execution failed: {err:#}")).await;
+                    send_status(
+                        &ui,
+                        Event::error(
+                            "vote.apply_failed",
+                            "Could not apply the room’s vote result.")
+                            .cause(&err),
+                    ).await;
                 }
 
                 if let Err(err) = maybe_start_pending_playback(
@@ -1263,7 +1497,13 @@ async fn run_network_with_output(
                 )
                 .await
                 {
-                    send_status(&ui, format!("playback prepare failed: {err:#}")).await;
+                    send_status(
+                        &ui,
+                        Event::error(
+                            "playback.prepare_failed",
+                            "Could not prepare audio for playback.")
+                            .cause(&err),
+                    ).await;
                 }
 
                 if let Err(err) = resolve_buffer_operation(
@@ -1281,7 +1521,13 @@ async fn run_network_with_output(
                 )
                 .await
                 {
-                    send_status(&ui, format!("buffer operation failed: {err:#}")).await;
+                    send_status(
+                        &ui,
+                        Event::error(
+                            "playback.coordinate_failed",
+                            "Could not coordinate buffered playback.")
+                            .cause(&err),
+                    ).await;
                 }
 
                 if let Err(err) = start_next_if_idle(
@@ -1299,7 +1545,13 @@ async fn run_network_with_output(
                 )
                 .await
                 {
-                    send_status(&ui, format!("buffer prepare failed: {err:#}")).await;
+                    send_status(
+                        &ui,
+                        Event::error(
+                            "playback.prepare_failed",
+                            "Could not prepare audio for playback.")
+                            .cause(&err),
+                    ).await;
                 }
 
                 if let Err(err) = maybe_pause_for_buffer_health_loss(
@@ -1319,7 +1571,13 @@ async fn run_network_with_output(
                 )
                 .await
                 {
-                    send_status(&ui, format!("buffer health recovery failed: {err:#}")).await;
+                    send_status(
+                        &ui,
+                        Event::error(
+                            "playback.resume_failed",
+                            "Could not resume playback after buffering.")
+                            .cause(&err),
+                    ).await;
                 }
 
                 let mut finished_current = None;
@@ -1341,7 +1599,13 @@ async fn run_network_with_output(
                         }
                         failed_audio_sessions.insert(state.session_id.clone());
                         if state.leader_peer_id == local_peer_id.to_string() {
-                            send_status(&ui, format!("local playback failed: {err:#}")).await;
+                            send_status(
+                                &ui,
+                                Event::error(
+                                    "playback.local_failed",
+                                    "Playback failed on this device.")
+                                    .cause(&err),
+                            ).await;
                             stop_current_playback(
                                 &mut music,
                                 &mut audio_player,
@@ -1431,7 +1695,9 @@ async fn run_network_with_output(
                             send_playback_view(&ui, &state).await;
                             send_status(
                                 &ui,
-                                "track finished locally; waiting for leader".to_string(),
+                                Event::detail(
+                                    "playback.ended_local",
+                                    "This device reached the end of the track and is waiting for the leader."),
                             )
                             .await;
                         }
@@ -1454,7 +1720,13 @@ async fn run_network_with_output(
                     music.queue_updated_at,
                     &music.queue,
                 ) {
-                    send_status(&ui, format!("sync summary failed: {err}")).await;
+                    send_status(
+                        &ui,
+                        Event::warn(
+                            "sync.summary_failed",
+                            "Could not announce the local sync state.")
+                            .cause(&err),
+                    ).await;
                 }
             },
             _ = history_sync_burst.tick(), if swarm.room.is_some() => {
@@ -1474,7 +1746,13 @@ async fn run_network_with_output(
                     music.queue_updated_at,
                     &music.queue,
                 ) {
-                    send_status(&ui, format!("sync summary failed: {err}")).await;
+                    send_status(
+                        &ui,
+                        Event::warn(
+                            "sync.summary_failed",
+                            "Could not announce the local sync state.")
+                            .cause(&err),
+                    ).await;
                 }
             },
             _ = music_sync.tick() => {
@@ -1714,11 +1992,12 @@ async fn apply_connection_effects(
                     .count();
                 if closed_relays > 0 {
                     let status = match reason {
-                        RelayCloseReason::HandoffSettled => {
-                            format!(
-                                "direct connection settled with {peer_id}; closing {closed_relays} relay link(s)"
-                            )
-                        }
+                        RelayCloseReason::HandoffSettled => Event::info(
+                            "network.handoff_verified",
+                            "Peer delivery was verified. Releasing the fallback relay circuit.",
+                        )
+                        .reference("peer", peer_id)
+                        .field("closed_circuits", closed_relays),
                     };
                     send_status(ui, status).await;
                 }
@@ -1730,17 +2009,21 @@ async fn apply_connection_effects(
                 if swarm.close_connection(connection_id) {
                     send_status(
                         ui,
-                        format!(
-                            "closed early direct connection to {peer_id}; waiting for chat subscription or warmup timeout"
-                        ),
+                        Event::detail(
+                            "network.direct_deferred",
+                            "Direct handoff is waiting for the peer’s room subscription.",
+                        )
+                        .reference("peer", peer_id),
                     )
                     .await;
                 } else {
                     send_status(
                         ui,
-                        format!(
-                            "early direct connection to {peer_id} is waiting for chat subscription or warmup timeout"
-                        ),
+                        Event::detail(
+                            "network.direct_deferred",
+                            "Direct handoff is waiting for the peer’s room subscription.",
+                        )
+                        .reference("peer", peer_id),
                     )
                     .await;
                 }
@@ -1770,13 +2053,29 @@ async fn handle_swarm_event(
         } => {
             swarm.reservation_listening(listener_id);
             swarm.listen_address_changed(&address);
-            send_status(ui, format!("listening on {address}")).await;
+            #[cfg(test)]
+            let _ = ui
+                .send(UiEvent::TestListenAddress(address.to_string()))
+                .await;
+            send_status(
+                ui,
+                Event::detail("network.listening", "A network listener is ready.")
+                    .field("circuit", is_relay_address(&address)),
+            )
+            .await;
         }
         SwarmEvent::ExpiredListenAddr { address, .. } => swarm.listen_address_changed(&address),
         SwarmEvent::ListenerClosed { listener_id, .. } => swarm.reservation_closed(listener_id),
         SwarmEvent::ExternalAddrConfirmed { address } => {
             swarm.listen_address_changed(&address);
-            send_status(ui, format!("confirmed external address {address}")).await;
+            send_status(
+                ui,
+                Event::detail(
+                    "network.external_confirmed",
+                    "An external address was confirmed.",
+                ),
+            )
+            .await;
             if is_relay_address(&address) {
                 register_with_rendezvous_nodes(swarm, rendezvous_nodes, rendezvous_namespace, ui)
                     .await;
@@ -1784,7 +2083,14 @@ async fn handle_swarm_event(
         }
         SwarmEvent::ExternalAddrExpired { address } => {
             swarm.listen_address_changed(&address);
-            send_status(ui, format!("expired external address {address}")).await;
+            send_status(
+                ui,
+                Event::detail(
+                    "network.external_expired",
+                    "An advertised external address expired.",
+                ),
+            )
+            .await;
         }
         SwarmEvent::ConnectionEstablished {
             peer_id,
@@ -1831,12 +2137,24 @@ async fn handle_swarm_event(
                 schedule_sync_burst(ctx.sync_announcements);
                 send_status(
                     ui,
-                    format!("room peer {peer_id} reconnected; refreshing sync"),
+                    Event::info(
+                        "network.reconnected",
+                        "Peer connectivity returned. Refreshing room history and queue state.",
+                    )
+                    .recovers("network.isolated"),
                 )
                 .await;
             }
             if let Err(err) = trigger_sync(swarm, &targets, &mut ctx) {
-                send_status(ui, format!("sync summary failed: {err}")).await;
+                send_status(
+                    ui,
+                    Event::warn(
+                        "sync.summary_failed",
+                        "Could not announce the local sync state.",
+                    )
+                    .cause(&err),
+                )
+                .await;
             }
             if let Err(err) = publish_music_snapshot_if_due(
                 ctx.sync_announcements,
@@ -1846,7 +2164,15 @@ async fn handle_swarm_event(
                 ctx.local_peer_id,
                 ctx.music,
             ) {
-                send_status(ui, format!("music snapshot failed: {err}")).await;
+                send_status(
+                    ui,
+                    Event::warn(
+                        "sync.music_failed",
+                        "Could not announce the current playback and queue state.",
+                    )
+                    .cause(&err),
+                )
+                .await;
             }
         }
         SwarmEvent::ConnectionClosed {
@@ -1854,13 +2180,21 @@ async fn handle_swarm_event(
             connection_id,
             endpoint,
             num_established,
+            cause,
             ..
         } => {
             let was_relayed =
                 endpoint.is_relayed() || is_relay_address(endpoint.get_remote_address());
             swarm.link(peer_id, connection_id, None);
-            let effects =
+            let mut effects =
                 connections.connection_closed(peer_id, connection_id, was_relayed, num_established);
+            if let Some(cause) = cause {
+                for effect in &mut effects {
+                    if let ConnectionEffect::Status(entry) = effect {
+                        *entry = entry.clone().cause(&cause);
+                    }
+                }
+            }
             apply_connection_effects(swarm, connections, ui, rendezvous_nodes, effects).await;
 
             if num_established == 0 {
@@ -1875,7 +2209,9 @@ async fn handle_swarm_event(
                 {
                     send_status(
                         ui,
-                        "all room peers disconnected; starting rendezvous recovery".to_string(),
+                        Event::warn(
+                            "network.isolated",
+                            "Peer connectivity was lost. Looking for a new route through discovery and relays."),
                     )
                     .await;
                 }
@@ -1907,7 +2243,15 @@ async fn handle_swarm_event(
                         )
                         .await
                         {
-                            send_status(ui, format!("buffer operation failed: {err:#}")).await;
+                            send_status(
+                                ui,
+                                Event::error(
+                                    "playback.coordinate_failed",
+                                    "Could not coordinate buffered playback.",
+                                )
+                                .cause(&err),
+                            )
+                            .await;
                         }
                         send_buffer_view(ui, ctx.buffer_coordinator, ctx.local_peer_id).await;
                     }
@@ -1921,7 +2265,15 @@ async fn handle_swarm_event(
                     )
                     .await
                     {
-                        send_status(ui, format!("playback start failed: {err:#}")).await;
+                        send_status(
+                            ui,
+                            Event::error(
+                                "playback.start_failed",
+                                "Could not start synchronized playback.",
+                            )
+                            .cause(&err),
+                        )
+                        .await;
                     }
                 }
             }
@@ -1934,12 +2286,25 @@ async fn handle_swarm_event(
                 let effects =
                     connections.learn_direct_addresses(peer_id, [address], Instant::now());
                 apply_connection_effects(swarm, connections, ui, rendezvous_nodes, effects).await;
-                send_status(ui, format!("mDNS discovered {peer_id}")).await;
+                send_status(
+                    ui,
+                    Event::detail("network.lan_found", "LAN discovery found a peer.")
+                        .reference("peer", peer_id),
+                )
+                .await;
             }
             if discovered {
                 let targets = PublishTargets { rendezvous_nodes };
                 if let Err(err) = trigger_sync(swarm, &targets, &mut ctx) {
-                    send_status(ui, format!("sync summary failed: {err}")).await;
+                    send_status(
+                        ui,
+                        Event::warn(
+                            "sync.summary_failed",
+                            "Could not announce the local sync state.",
+                        )
+                        .cause(&err),
+                    )
+                    .await;
                 }
                 if let Err(err) = publish_music_snapshot_if_due(
                     ctx.sync_announcements,
@@ -1949,7 +2314,15 @@ async fn handle_swarm_event(
                     ctx.local_peer_id,
                     ctx.music,
                 ) {
-                    send_status(ui, format!("music snapshot failed: {err}")).await;
+                    send_status(
+                        ui,
+                        Event::warn(
+                            "sync.music_failed",
+                            "Could not announce the current playback and queue state.",
+                        )
+                        .cause(&err),
+                    )
+                    .await;
                 }
             }
         }
@@ -1962,7 +2335,12 @@ async fn handle_swarm_event(
                     send_peer_names(ui, &*ctx.peer_names).await;
                 }
 
-                send_status(ui, format!("mDNS expired {peer_id}")).await;
+                send_status(
+                    ui,
+                    Event::detail("network.lan_expired", "A peer’s LAN advertisement expired.")
+                        .reference("peer", peer_id),
+                )
+                .await;
             }
         }
         SwarmEvent::NewExternalAddrOfPeer { peer_id, address } => {
@@ -1982,31 +2360,51 @@ async fn handle_swarm_event(
             error,
             ..
         })) => {
-            send_status(ui, format!("identify failed {peer_id}: {error}")).await;
+            send_status(
+                ui,
+                Event::detail(
+                    "network.identify_failed",
+                    "Could not exchange peer capabilities.",
+                )
+                .reference("peer", peer_id)
+                .cause(error),
+            )
+            .await;
         }
         SwarmEvent::Behaviour(BehaviourEvent::Rendezvous(
             rendezvous::client::Event::Registered {
                 rendezvous_node,
-                namespace,
                 ttl,
+                ..
             },
         )) => {
             send_status(
                 ui,
-                format!("registered with rendezvous {rendezvous_node} in {namespace} for {ttl}s"),
+                Event::detail(
+                    "network.registered",
+                    "Registered with the discovery server.",
+                )
+                .reference("peer", rendezvous_node)
+                .field("ttl_seconds", ttl)
+                .recovers("network.register_failed"),
             )
             .await;
         }
         SwarmEvent::Behaviour(BehaviourEvent::Rendezvous(
             rendezvous::client::Event::RegisterFailed {
                 rendezvous_node,
-                namespace,
                 error,
+                ..
             },
         )) => {
             send_status(
                 ui,
-                format!("rendezvous register failed {rendezvous_node} in {namespace}: {error:?}"),
+                Event::warn(
+                    "network.register_failed",
+                    "The discovery server declined registration.",
+                )
+                .reference("peer", rendezvous_node)
+                .label("response", &format!("{error:?}")),
             )
             .await;
         }
@@ -2029,30 +2427,45 @@ async fn handle_swarm_event(
             .await;
             send_status(
                 ui,
-                format!("rendezvous {rendezvous_node} returned {count} peer address set(s)"),
+                Event::detail(
+                    "network.discovered",
+                    "Received peer candidates from the discovery server.",
+                )
+                .reference("peer", rendezvous_node)
+                .field("candidates", count),
             )
             .await;
         }
         SwarmEvent::Behaviour(BehaviourEvent::Rendezvous(
             rendezvous::client::Event::DiscoverFailed {
                 rendezvous_node,
-                namespace,
                 error,
+                ..
             },
         )) => {
-            let namespace = namespace
-                .map(|namespace| namespace.to_string())
-                .unwrap_or_else(|| "all namespaces".to_string());
             send_status(
                 ui,
-                format!("rendezvous discover failed {rendezvous_node} in {namespace}: {error:?}"),
+                Event::warn(
+                    "network.discovery_failed",
+                    "Could not fetch peer candidates from the discovery server.",
+                )
+                .reference("peer", rendezvous_node)
+                .label("response", &format!("{error:?}")),
             )
             .await;
         }
         SwarmEvent::Behaviour(BehaviourEvent::Rendezvous(rendezvous::client::Event::Expired {
             peer,
         })) => {
-            send_status(ui, format!("rendezvous registration expired for {peer}")).await;
+            send_status(
+                ui,
+                Event::detail(
+                    "network.registration_expired",
+                    "A discovery registration expired.",
+                )
+                .reference("peer", peer),
+            )
+            .await;
         }
         SwarmEvent::Behaviour(BehaviourEvent::Gossipsub(gossipsub::Event::Subscribed {
             peer_id,
@@ -2063,7 +2476,15 @@ async fn handle_swarm_event(
                 apply_connection_effects(swarm, connections, ui, rendezvous_nodes, effects).await;
                 let targets = PublishTargets { rendezvous_nodes };
                 if let Err(err) = trigger_sync(swarm, &targets, &mut ctx) {
-                    send_status(ui, format!("sync summary failed: {err}")).await;
+                    send_status(
+                        ui,
+                        Event::warn(
+                            "sync.summary_failed",
+                            "Could not announce the local sync state.",
+                        )
+                        .cause(&err),
+                    )
+                    .await;
                 }
             }
         }
@@ -2081,23 +2502,25 @@ async fn handle_swarm_event(
         )) => {
             send_status(
                 ui,
-                format!("peer {peer_id} cannot receive room messages: gossipsub is not supported"),
+                Event::warn(
+                    "network.incompatible",
+                    "This peer does not support the room messaging protocol.",
+                )
+                .reference("peer", peer_id),
             )
             .await;
         }
         SwarmEvent::Behaviour(
-            BehaviourEvent::Gossipsub(gossipsub::Event::SlowPeer {
-                peer_id,
-                failed_messages,
-            })
-            | BehaviourEvent::Alternate(gossipsub::Event::SlowPeer {
-                peer_id,
-                failed_messages,
-            }),
+            BehaviourEvent::Gossipsub(gossipsub::Event::SlowPeer { peer_id, .. })
+            | BehaviourEvent::Alternate(gossipsub::Event::SlowPeer { peer_id, .. }),
         ) => {
             send_status(
                 ui,
-                format!("gossipsub slow peer {peer_id}: {failed_messages:?}"),
+                Event::warn(
+                    "network.congested",
+                    "A peer is falling behind on room messages. Checking alternate routes.",
+                )
+                .reference("peer", peer_id),
             )
             .await;
             swarm.congestion(peer_id);
@@ -2109,7 +2532,11 @@ async fn handle_swarm_event(
             {
                 send_status(
                     ui,
-                    format!("removed slow peer {peer_id} from current buffer quorum"),
+                    Event::info(
+                        "playback.slow_peer",
+                        "A slow peer was removed from this preparation’s readiness count.",
+                    )
+                    .reference("peer", peer_id),
                 )
                 .await;
                 if let Err(err) = resolve_buffer_operation(
@@ -2127,7 +2554,15 @@ async fn handle_swarm_event(
                 )
                 .await
                 {
-                    send_status(ui, format!("buffer operation failed: {err:#}")).await;
+                    send_status(
+                        ui,
+                        Event::error(
+                            "playback.coordinate_failed",
+                            "Could not coordinate buffered playback.",
+                        )
+                        .cause(&err),
+                    )
+                    .await;
                 }
                 send_buffer_view(ui, ctx.buffer_coordinator, ctx.local_peer_id).await;
             }
@@ -2158,15 +2593,42 @@ async fn handle_swarm_event(
             }
         }
         SwarmEvent::Behaviour(BehaviourEvent::Relay(event)) => {
-            send_status(ui, format!("relay event: {event:?}")).await;
+            let record = match event {
+                relay::client::Event::ReservationReqAccepted {
+                    relay_peer_id,
+                    renewal,
+                    ..
+                } => Event::detail(
+                    "network.relay_reserved",
+                    "An inbound relay route is reserved.",
+                )
+                .reference("peer", relay_peer_id)
+                .field("renewal", renewal),
+                relay::client::Event::OutboundCircuitEstablished { relay_peer_id, .. } => {
+                    Event::detail(
+                        "network.outbound_circuit",
+                        "An outbound relay circuit opened.",
+                    )
+                    .reference("peer", relay_peer_id)
+                }
+                relay::client::Event::InboundCircuitEstablished { src_peer_id, .. } => {
+                    Event::detail(
+                        "network.inbound_circuit",
+                        "An inbound relay circuit opened.",
+                    )
+                    .reference("peer", src_peer_id)
+                }
+            };
+            send_status(ui, record).await;
         }
         SwarmEvent::Behaviour(BehaviourEvent::Dcutr(event)) => match event.result {
-            Ok(connection_id) => {
+            Ok(_) => {
                 let mut effects = connections.dcutr_succeeded(event.remote_peer_id);
-                effects.push(ConnectionEffect::Status(format!(
-                    "direct upgrade succeeded with {} on {connection_id:?}",
-                    event.remote_peer_id
-                )));
+                effects.push(ConnectionEffect::Status(
+                    Event::info("network.direct_upgrade", "Direct NAT traversal succeeded.")
+                        .reference("peer", event.remote_peer_id)
+                        .recovers("network.promotion_failed"),
+                ));
                 apply_connection_effects(swarm, connections, ui, rendezvous_nodes, effects).await;
             }
             Err(err) => {
@@ -2186,7 +2648,11 @@ async fn handle_swarm_event(
             } else {
                 send_status(
                     ui,
-                    format!("outgoing connection error unknown peer: {error}"),
+                    Event::detail(
+                        "network.dial_failed",
+                        "An outgoing connection attempt failed.",
+                    )
+                    .cause(error),
                 )
                 .await;
             }
@@ -2258,12 +2724,25 @@ async fn ensure_rendezvous_connections(
             .build();
         match swarm.dial(dial_opts) {
             Ok(()) => {
-                send_status(ui, format!("reconnecting rendezvous {peer_id}")).await;
+                send_status(
+                    ui,
+                    Event::detail(
+                        "network.discovery_reconnect",
+                        "Reconnecting to the discovery server.",
+                    )
+                    .reference("peer", peer_id),
+                )
+                .await;
             }
             Err(err) => {
                 send_status(
                     ui,
-                    format!("rendezvous reconnect dial failed {peer_id}: {err}"),
+                    Event::warn(
+                        "network.discovery_dial_failed",
+                        "Could not reconnect to the discovery server.",
+                    )
+                    .reference("peer", peer_id)
+                    .cause(&err),
                 )
                 .await;
             }
@@ -2293,9 +2772,11 @@ async fn register_with_rendezvous_node(
     if !has_external_addresses(swarm) {
         send_status(
             ui,
-            format!(
-                "rendezvous register deferred {rendezvous_node}: waiting for confirmed external address"
-            ),
+            Event::detail(
+                "network.register_deferred",
+                "Registration is waiting for a confirmed external address.",
+            )
+            .reference("peer", rendezvous_node),
         )
         .await;
         return;
@@ -2309,14 +2790,20 @@ async fn register_with_rendezvous_node(
         Ok(()) => {
             send_status(
                 ui,
-                format!("registering with rendezvous {rendezvous_node} in {namespace}"),
+                Event::detail("network.registering", "Requesting discovery registration.")
+                    .reference("peer", rendezvous_node),
             )
             .await;
         }
         Err(err) => {
             send_status(
                 ui,
-                format!("rendezvous register request failed {rendezvous_node}: {err:?}"),
+                Event::warn(
+                    "network.register_failed",
+                    "Could not request discovery registration.",
+                )
+                .reference("peer", rendezvous_node)
+                .cause(format!("{err:?}")),
             )
             .await;
         }
@@ -2343,7 +2830,11 @@ async fn unregister_from_rendezvous_nodes(
             .unregister(namespace.clone(), rendezvous_node);
         send_status(
             ui,
-            format!("unregistering from rendezvous {rendezvous_node} in {namespace}"),
+            Event::detail(
+                "network.unregistering",
+                "Releasing the discovery registration.",
+            )
+            .reference("peer", rendezvous_node),
         )
         .await;
     }
@@ -2354,7 +2845,7 @@ async fn unregister_from_rendezvous_nodes(
         tokio::select! {
             _ = &mut grace => break,
             event = swarm.select_next_some() => {
-                match event { SwarmEvent::Behaviour(BehaviourEvent::Directory(e))=>swarm.exchange(e),SwarmEvent::Behaviour(BehaviourEvent::Rendezvous(event))=>send_status(ui, format!("rendezvous shutdown event: {event:?}")).await,_=>{} }
+                match event { SwarmEvent::Behaviour(BehaviourEvent::Directory(e))=>swarm.exchange(e),_=>{} }
             }
         }
     }
@@ -2408,7 +2899,11 @@ async fn discover_rendezvous_node(
     );
     send_status(
         ui,
-        format!("discovering peers via rendezvous {rendezvous_node} in {namespace}"),
+        Event::detail(
+            "network.discovery_requested",
+            "Requested peer candidates from the discovery server.",
+        )
+        .reference("peer", rendezvous_node),
     )
     .await;
 }
@@ -2469,16 +2964,24 @@ async fn dial_rendezvous_registrations(
             Ok(()) => {
                 send_status(
                     ui,
-                    format!(
-                        "dialing discovered peer {peer_id} ({address_count} candidate address(es))"
-                    ),
+                    Event::detail(
+                        "network.discovered_dial",
+                        "Connecting to a discovered peer.",
+                    )
+                    .reference("peer", peer_id)
+                    .field("candidates", address_count),
                 )
                 .await;
             }
             Err(err) => {
                 send_status(
                     ui,
-                    format!("rendezvous discovered peer dial failed {peer_id}: {err}"),
+                    Event::detail(
+                        "network.discovered_failed",
+                        "Could not reach a discovered peer.",
+                    )
+                    .reference("peer", peer_id)
+                    .cause(&err),
                 )
                 .await;
             }
@@ -2725,7 +3228,12 @@ async fn apply_wire_message(
     if let Err(reason) = validate_wire_source(&message, source_peer_id) {
         send_status(
             ui,
-            format!("ignored message from {source_peer_id}: {reason}"),
+            Event::warn(
+                "network.invalid_message",
+                "Discarded a room message whose sender could not be verified.",
+            )
+            .reference("peer", source_peer_id)
+            .label("reason", reason),
         )
         .await;
         return false;
@@ -2808,13 +3316,22 @@ async fn apply_wire_message(
                     Ok(RoomPublishOutcome::Published) => {
                         ctx.history_request_times
                             .insert(peer_id.clone(), Instant::now());
-                        send_status(ui, format!("requesting history from {peer_id}")).await;
+                        send_status(
+                            ui,
+                            Event::detail(
+                                "sync.history_requested",
+                                "Requested missing chat history.",
+                            )
+                            .reference("peer", &peer_id),
+                        )
+                        .await;
                     }
                     Ok(RoomPublishOutcome::NoSubscribers) => {
                         send_status(
                             ui,
-                            format!(
-                                "history request for {peer_id} not sent: no gossipsub subscribers"
+                            Event::detail(
+                                "sync.history_no_route",
+                                "History synchronization is waiting for a room subscriber.",
                             ),
                         )
                         .await;
@@ -2822,14 +3339,20 @@ async fn apply_wire_message(
                     Ok(RoomPublishOutcome::Congested) => {
                         send_status(
                             ui,
-                            format!(
-                                "history request for {peer_id} delayed: gossipsub queues are full"
+                            Event::warn(
+                                "sync.history_congested",
+                                "History synchronization is delayed because peer queues are full.",
                             ),
                         )
                         .await;
                     }
                     Err(err) => {
-                        send_status(ui, format!("history request failed: {err}")).await;
+                        send_status(
+                            ui,
+                            Event::warn("sync.history_failed", "Could not exchange chat history.")
+                                .cause(&err),
+                        )
+                        .await;
                     }
                 }
             }
@@ -2857,7 +3380,10 @@ async fn apply_wire_message(
                         Ok(RoomPublishOutcome::NoSubscribers) => {
                             send_status(
                                 ui,
-                                format!("history response to {requester} deferred: no subscribers"),
+                                Event::detail(
+                                    "sync.history_no_route",
+                                    "History synchronization is waiting for a room subscriber.",
+                                ),
                             )
                             .await;
                             break;
@@ -2865,15 +3391,23 @@ async fn apply_wire_message(
                         Ok(RoomPublishOutcome::Congested) => {
                             send_status(
                                 ui,
-                                format!(
-                                    "history response to {requester} deferred: queues are full"
-                                ),
+                                Event::warn(
+                                    "sync.history_congested",
+                                    "History synchronization is delayed because peer queues are full."),
                             )
                             .await;
                             break;
                         }
                         Err(err) => {
-                            send_status(ui, format!("history response failed: {err}")).await;
+                            send_status(
+                                ui,
+                                Event::warn(
+                                    "sync.history_failed",
+                                    "Could not exchange chat history.",
+                                )
+                                .cause(&err),
+                            )
+                            .await;
                             break;
                         }
                     }
@@ -2917,7 +3451,9 @@ async fn apply_wire_message(
                     send_history_snapshot(ui, ctx.history).await;
                     send_status(
                         ui,
-                        format!("merged {added} history messages, now {}", ctx.history.len()),
+                        Event::detail("sync.history_merged", "Merged missing chat history.")
+                            .field("added", added)
+                            .field("total", ctx.history.len()),
                     )
                     .await;
                 }
@@ -2952,13 +3488,19 @@ async fn apply_wire_message(
                     Ok(RoomPublishOutcome::Published) => {
                         ctx.queue_request_times
                             .insert(peer_id.clone(), Instant::now());
-                        send_status(ui, format!("requesting queue from {peer_id}")).await;
+                        send_status(
+                            ui,
+                            Event::detail("sync.queue_requested", "Requested the latest queue.")
+                                .reference("peer", &peer_id),
+                        )
+                        .await;
                     }
                     Ok(RoomPublishOutcome::NoSubscribers) => {
                         send_status(
                             ui,
-                            format!(
-                                "queue request for {peer_id} not sent: no gossipsub subscribers"
+                            Event::detail(
+                                "sync.queue_no_route",
+                                "Queue synchronization is waiting for a room subscriber.",
                             ),
                         )
                         .await;
@@ -2966,14 +3508,23 @@ async fn apply_wire_message(
                     Ok(RoomPublishOutcome::Congested) => {
                         send_status(
                             ui,
-                            format!(
-                                "queue request for {peer_id} delayed: gossipsub queues are full"
+                            Event::warn(
+                                "sync.queue_congested",
+                                "Queue synchronization is delayed because peer queues are full.",
                             ),
                         )
                         .await;
                     }
                     Err(err) => {
-                        send_status(ui, format!("queue request failed: {err}")).await;
+                        send_status(
+                            ui,
+                            Event::warn(
+                                "sync.queue_failed",
+                                "Could not exchange the current queue.",
+                            )
+                            .cause(&err),
+                        )
+                        .await;
                     }
                 }
             }
@@ -3004,14 +3555,19 @@ async fn apply_wire_message(
 
                 match publish_room_wire_with_outcome(swarm, ctx.topic, &response) {
                     Ok(RoomPublishOutcome::Published) => {
-                        send_status(ui, format!("sent {} queue item(s)", ctx.music.queue.len()))
-                            .await;
+                        send_status(
+                            ui,
+                            Event::detail("sync.queue_sent", "Sent the current queue.")
+                                .field("items", ctx.music.queue.len()),
+                        )
+                        .await;
                     }
                     Ok(RoomPublishOutcome::NoSubscribers) => {
                         send_status(
                             ui,
-                            format!(
-                                "queue response to {requester} not sent: no gossipsub subscribers"
+                            Event::detail(
+                                "sync.queue_no_route",
+                                "Queue synchronization is waiting for a room subscriber.",
                             ),
                         )
                         .await;
@@ -3019,14 +3575,23 @@ async fn apply_wire_message(
                     Ok(RoomPublishOutcome::Congested) => {
                         send_status(
                             ui,
-                            format!(
-                                "queue response to {requester} delayed: gossipsub queues are full"
+                            Event::warn(
+                                "sync.queue_congested",
+                                "Queue synchronization is delayed because peer queues are full.",
                             ),
                         )
                         .await;
                     }
                     Err(err) => {
-                        send_status(ui, format!("queue response failed: {err}")).await;
+                        send_status(
+                            ui,
+                            Event::warn(
+                                "sync.queue_failed",
+                                "Could not exchange the current queue.",
+                            )
+                            .cause(&err),
+                        )
+                        .await;
                     }
                 }
             }
@@ -3034,11 +3599,19 @@ async fn apply_wire_message(
         }
         WireMessage::QueueResponse { target, state, .. } => {
             if target == ctx.local_peer_id.to_string() {
-                if apply_remote_queue_state(ui, ctx, state, "synced queue").await {
+                if apply_remote_queue_state(ui, ctx, state).await {
                     if let Err(err) =
                         resolve_active_vote_after_queue_apply(ctx, swarm, &targets, ui).await
                     {
-                        send_status(ui, format!("vote execution failed: {err:#}")).await;
+                        send_status(
+                            ui,
+                            Event::error(
+                                "vote.apply_failed",
+                                "Could not apply the room’s vote result.",
+                            )
+                            .cause(&err),
+                        )
+                        .await;
                     }
                 }
             }
@@ -3109,11 +3682,19 @@ async fn apply_wire_message(
                 .await
                 {
                     Ok(()) => {
-                        if ctx
-                            .buffer_coordinator
-                            .clear_matching_playback_state(&state)
-                            .is_some()
+                        if let Some(op) =
+                            ctx.buffer_coordinator.clear_matching_playback_state(&state)
                         {
+                            send_status(
+                                ui,
+                                Event::info(
+                                    "playback.confirmed",
+                                    "The leader confirmed the prepared playback state.",
+                                )
+                                .reference("operation", &op.operation_id)
+                                .recovers("playback.waiting"),
+                            )
+                            .await;
                             let _ = ui.send(UiEvent::PlaybackBuffer(None)).await;
                         }
                     }
@@ -3128,7 +3709,15 @@ async fn apply_wire_message(
                         {
                             return true;
                         }
-                        send_status(ui, format!("playback sync failed: {err:#}")).await;
+                        send_status(
+                            ui,
+                            Event::error(
+                                "playback.sync_failed",
+                                "Could not synchronize local playback with the room.",
+                            )
+                            .cause(&err),
+                        )
+                        .await;
                         mark_local_audio_session_failed(
                             &mut *ctx.audio_player,
                             ctx.music,
@@ -3197,18 +3786,37 @@ async fn apply_wire_message(
                                 &state.session_id,
                                 ctx.local_peer_id,
                             ) {
-                                send_status(ui, format!("playback ready failed: {err}")).await;
+                                send_status(
+                                    ui,
+                                    Event::warn(
+                                        "playback.ready_failed",
+                                        "Could not announce playback readiness.",
+                                    )
+                                    .cause(&err),
+                                )
+                                .await;
                             }
                         }
                     }
                     Err(err) => {
-                        send_status(ui, format!("playback prepare failed: {err:#}")).await;
+                        send_status(
+                            ui,
+                            Event::error(
+                                "playback.prepare_failed",
+                                "Could not prepare audio for playback.",
+                            )
+                            .cause(&err),
+                        )
+                        .await;
                     }
                 }
             } else if !is_expected {
                 send_status(
                     ui,
-                    "ignored playback prepare for another peer set".to_string(),
+                    Event::detail(
+                        "playback.other_listeners",
+                        "The preparation was addressed to another group of listeners.",
+                    ),
                 )
                 .await;
             }
@@ -3224,7 +3832,17 @@ async fn apply_wire_message(
                 .mark_playback_ready(&session_id, &peer_id, ctx.local_peer_id)
             {
                 PlaybackReadyOutcome::Marked { ready, expected } => {
-                    send_status(ui, format!("peer {peer_id} ready ({ready}/{expected})")).await;
+                    send_status(
+                        ui,
+                        Event::detail(
+                            "playback.peer_ready",
+                            "A listener has buffered the requested audio.",
+                        )
+                        .reference("peer", &peer_id)
+                        .field("ready", ready)
+                        .field("expected", expected),
+                    )
+                    .await;
                 }
                 PlaybackReadyOutcome::Ignored => {}
             }
@@ -3239,7 +3857,15 @@ async fn apply_wire_message(
             )
             .await
             {
-                send_status(ui, format!("playback start failed: {err:#}")).await;
+                send_status(
+                    ui,
+                    Event::error(
+                        "playback.start_failed",
+                        "Could not start synchronized playback.",
+                    )
+                    .cause(&err),
+                )
+                .await;
             }
             true
         }
@@ -3408,6 +4034,9 @@ async fn apply_wire_message(
                 BUFFER_OPERATION_TIMEOUT + Duration::from_secs(10),
                 Instant::now(),
             );
+            if let Some(op) = ctx.buffer_coordinator.active() {
+                send_status(ui, prepare_wait(op)).await;
+            }
             publish_playback_buffer_status(
                 swarm,
                 ctx.topic,
@@ -3500,8 +4129,9 @@ async fn apply_wire_message(
                 if !audio_available {
                     send_status(
                         ui,
-                        "audio output unavailable locally; reporting buffer ready so the room can continue"
-                            .to_string(),
+                        Event::detail(
+                            "output.ready_without_device",
+                            "Reported ready so other listeners can continue while local output is unavailable."),
                     )
                     .await;
                 }
@@ -3529,6 +4159,10 @@ async fn apply_wire_message(
                 &peer_id,
                 &peer_status,
             );
+            let changed_kind = ctx
+                .buffer_coordinator
+                .status_for(&operation_id, &session_id, &peer_id)
+                .is_none_or(|previous| previous.status != status);
             let status_outcome = ctx.buffer_coordinator.mark_status(
                 &operation_id,
                 &session_id,
@@ -3541,6 +4175,32 @@ async fn apply_wire_message(
             let is_local_leader = ctx.buffer_coordinator.active().is_some_and(|operation| {
                 operation.state.leader_peer_id == ctx.local_peer_id.to_string()
             });
+            if is_local_leader
+                && changed_kind
+                && let BufferStatusOutcome::Accepted(BufferQuorum::Waiting {
+                    ready, threshold, ..
+                }) = status_outcome
+                && let Some(op) = ctx.buffer_coordinator.active()
+            {
+                send_status(
+                    ui,
+                    Event::detail(
+                        "playback.readiness",
+                        format!(
+                            "{} of {} listeners are ready for {} at {}. {threshold} required.",
+                            ready,
+                            op.expected_peers.len(),
+                            buffer_action(&op.kind).to_lowercase(),
+                            display_position(op.state.position_ms)
+                        ),
+                    )
+                    .reference("operation", &operation_id)
+                    .reference("peer", &peer_id)
+                    .field("ready", ready)
+                    .field("required", threshold),
+                )
+                .await;
+            }
             if is_local_leader {
                 if let Err(err) = resolve_buffer_operation(
                     ctx.buffer_coordinator,
@@ -3557,7 +4217,15 @@ async fn apply_wire_message(
                 )
                 .await
                 {
-                    send_status(ui, format!("buffer operation failed: {err:#}")).await;
+                    send_status(
+                        ui,
+                        Event::error(
+                            "playback.coordinate_failed",
+                            "Could not coordinate buffered playback.",
+                        )
+                        .cause(&err),
+                    )
+                    .await;
                 }
             }
             if !duplicate_status && !matches!(status_outcome, BufferStatusOutcome::Ignored) {
@@ -3600,16 +4268,34 @@ async fn apply_wire_message(
                     player.stop();
                 }
                 let _ = ui.send(UiEvent::PlaybackBuffer(None)).await;
-                send_status(ui, format!("buffer canceled: {reason}")).await;
+                send_status(
+                    ui,
+                    Event::detail(
+                        "playback.remote_cancel",
+                        "The leader canceled this preparation.",
+                    )
+                    .reference("operation", &operation_id)
+                    .cause(&reason)
+                    .recovers("playback.waiting"),
+                )
+                .await;
             }
             true
         }
         WireMessage::QueueState { state, .. } => {
-            if apply_remote_queue_state(ui, ctx, state, "queue updated").await {
+            if apply_remote_queue_state(ui, ctx, state).await {
                 if let Err(err) =
                     resolve_active_vote_after_queue_apply(ctx, swarm, &targets, ui).await
                 {
-                    send_status(ui, format!("vote execution failed: {err:#}")).await;
+                    send_status(
+                        ui,
+                        Event::error(
+                            "vote.apply_failed",
+                            "Could not apply the room’s vote result.",
+                        )
+                        .cause(&err),
+                    )
+                    .await;
                 }
             }
             true
@@ -3646,11 +4332,15 @@ async fn apply_wire_message(
                     .await;
                     send_status(
                         ui,
-                        format!(
-                            "vote requested by {}: {} (/vote yes|no)",
-                            short_peer(&proposal.proposer),
-                            describe_vote_action(&proposal.action, &ctx.music.queue)
-                        ),
+                        Event::info(
+                            "vote.opened",
+                            format!(
+                                "A peer opened a vote to {}.",
+                                describe_vote_action(&proposal.action, &ctx.music.queue)
+                            ),
+                        )
+                        .reference("vote", &proposal.vote_id)
+                        .reference("peer", &proposal.proposer),
                     )
                     .await;
                     request_queue_for_vote_context(
@@ -3669,14 +4359,20 @@ async fn apply_wire_message(
                 Err("another vote is active") => {
                     send_status(
                         ui,
-                        format!("ignored vote {}; another vote is active", proposal.vote_id),
+                        Event::detail(
+                            "vote.busy",
+                            "Ignored a proposal while another vote was active.",
+                        )
+                        .reference("vote", &proposal.vote_id),
                     )
                     .await;
                 }
                 Err(reason) => {
                     send_status(
                         ui,
-                        format!("ignored stale vote {}: {reason}", proposal.vote_id),
+                        Event::detail("vote.stale", "Ignored an outdated vote proposal.")
+                            .reference("vote", &proposal.vote_id)
+                            .label("reason", reason),
                     )
                     .await;
                 }
@@ -3697,13 +4393,12 @@ async fn apply_wire_message(
                 if let Some(vote) = ctx.music.active_vote.as_ref() {
                     send_status(
                         ui,
-                        format!(
-                            "vote {vote_id}: {} from {} ({}/{})",
-                            if approve { "yes" } else { "no" },
-                            short_peer(&peer_id),
-                            vote.approval_count(),
-                            threshold
-                        ),
+                        Event::detail("vote.ballot", "A room member cast a ballot.")
+                            .reference("vote", &vote_id)
+                            .reference("peer", &peer_id)
+                            .field("approved", approve)
+                            .field("approvals", vote.approval_count())
+                            .field("required", threshold),
                     )
                     .await;
                 }
@@ -3729,7 +4424,15 @@ async fn apply_wire_message(
             )
             .await
             {
-                send_status(ui, format!("vote execution failed: {err:#}")).await;
+                send_status(
+                    ui,
+                    Event::error(
+                        "vote.apply_failed",
+                        "Could not apply the room’s vote result.",
+                    )
+                    .cause(&err),
+                )
+                .await;
             }
             true
         }
@@ -3907,7 +4610,6 @@ async fn apply_remote_queue_state(
     ui: &mpsc::Sender<UiEvent>,
     ctx: &mut HistoryContext<'_>,
     state: QueueState,
-    status_prefix: &str,
 ) -> bool {
     let Some(outcome) = ctx.music.apply_remote_queue_state(state) else {
         return false;
@@ -3916,23 +4618,25 @@ async fn apply_remote_queue_state(
     let _ = ui.send(UiEvent::Queue(outcome.state.clone())).await;
     if let Some(invalidated) = outcome.invalidated_vote {
         let _ = ui.send(UiEvent::Vote(None)).await;
-        send_status(ui, format!("vote discarded: {}", invalidated.reason)).await;
+        send_status(
+            ui,
+            Event::info(
+                "vote.invalidated",
+                "The queue changed and the pending vote closed.",
+            )
+            .label("reason", invalidated.reason),
+        )
+        .await;
     }
     send_status(
         ui,
-        format!(
-            "{status_prefix} by {}",
-            short_peer(&outcome.state.updated_by)
-        ),
+        Event::detail("sync.queue_applied", "Applied a newer room queue.")
+            .reference("peer", &outcome.state.updated_by)
+            .field("items", outcome.state.items.len())
+            .field("version", outcome.state.version),
     )
     .await;
-    send_queue_status(
-        ui,
-        ctx.music.playback_state(),
-        &ctx.music.queue,
-        ctx.buffer_coordinator.active(),
-    )
-    .await;
+
     true
 }
 
@@ -4077,19 +4781,20 @@ async fn request_queue_for_vote_context(
             queue_request_times.insert(proposal.proposer.clone(), Instant::now());
             send_status(
                 ui,
-                format!(
-                    "requesting queue from {} for vote context",
-                    short_peer(&proposal.proposer)
-                ),
+                Event::detail(
+                    "sync.vote_queue",
+                    "Requested a newer queue to evaluate a vote.",
+                )
+                .reference("vote", &proposal.vote_id),
             )
             .await;
         }
         Ok(RoomPublishOutcome::NoSubscribers) => {
             send_status(
                 ui,
-                format!(
-                    "queue request for vote {} not sent: no gossipsub subscribers",
-                    proposal.vote_id
+                Event::detail(
+                    "sync.queue_no_route",
+                    "Queue synchronization is waiting for a room subscriber.",
                 ),
             )
             .await;
@@ -4097,15 +4802,20 @@ async fn request_queue_for_vote_context(
         Ok(RoomPublishOutcome::Congested) => {
             send_status(
                 ui,
-                format!(
-                    "queue request for vote {} delayed: gossipsub queues are full",
-                    proposal.vote_id
+                Event::warn(
+                    "sync.queue_congested",
+                    "Queue synchronization is delayed because peer queues are full.",
                 ),
             )
             .await;
         }
         Err(err) => {
-            send_status(ui, format!("queue request for vote context failed: {err}")).await;
+            send_status(
+                ui,
+                Event::warn("sync.queue_failed", "Could not exchange the current queue.")
+                    .cause(&err),
+            )
+            .await;
         }
     }
 }
@@ -4400,13 +5110,26 @@ async fn ensure_audio_output(
     match player::AudioPlayer::with_output(settings, true) {
         Ok(player) => {
             *audio_player = Some(player);
-            send_status(ui, format!("audio output recovered during {context}")).await;
+            send_status(
+                ui,
+                Event::info(
+                    "output.recovered",
+                    "Audio output is available again on this device.",
+                )
+                .label("during", context)
+                .recovers("output.unavailable"),
+            )
+            .await;
             true
         }
         Err(err) => {
             send_status(
                 ui,
-                format!("audio output unavailable during {context}: {err:#}"),
+                Event::warn(
+                    "output.unavailable",
+                    "Local audio output is unavailable. Other listeners can continue while this device retries.")
+                    .cause(&err)
+                    .label("during",context),
             )
             .await;
             false
@@ -4427,7 +5150,11 @@ async fn handle_local_audio_output_error(
     *audio_player = None;
     send_status(
         ui,
-        format!("audio output unavailable during {context}: {error:#}; will retry locally"),
+        Event::warn(
+            "output.unavailable",
+            "Local audio output is unavailable. Other listeners can continue while this device retries.")
+            .cause(error)
+            .label("during",context),
     )
     .await;
     true
@@ -4676,7 +5403,7 @@ async fn handle_audio_player_events(
                 operation_id,
                 session_id,
                 track_id,
-                message,
+                event,
             } => {
                 if !stream_event_matches_current(
                     buffer,
@@ -4687,7 +5414,13 @@ async fn handle_audio_player_events(
                 ) {
                     continue;
                 }
-                send_status(ui, message).await;
+                let event = event.reference("session", &session_id);
+                let event = if let Some(op) = operation_id {
+                    event.reference("operation", op)
+                } else {
+                    event
+                };
+                send_status(ui, event).await;
             }
             player::AudioPlayerEvent::Failed {
                 operation_id,
@@ -4751,7 +5484,16 @@ async fn handle_audio_player_events(
                     error: Some(error.clone()),
                 };
                 let _ = ui.send(UiEvent::PlaybackCache(Some(view))).await;
-                send_status(ui, format!("audio stream failed for {title}: {error}")).await;
+                send_status(
+                    ui,
+                    Event::error(
+                        "playback.stream_failed",
+                        format!("Could not read audio for “{}”.", safe_label(&title)),
+                    )
+                    .reference("session", &session_id)
+                    .cause(&error),
+                )
+                .await;
 
                 if let Some(operation_id) = operation_id.filter(|_| preparing) {
                     if let Some(state) = buffer
@@ -4832,12 +5574,24 @@ async fn handle_audio_player_events(
                     *audio_player = None;
                     send_status(
                         ui,
-                        format!("audio output error while idle: {error}; will reopen on playback"),
+                        Event::warn(
+                            "output.unavailable",
+                            "The idle output disconnected. It will reopen when playback starts.",
+                        )
+                        .cause(error),
                     )
                     .await;
                     continue;
                 }
-                send_status(ui, format!("audio output error: {error}; reopening output")).await;
+                send_status(
+                    ui,
+                    Event::warn(
+                        "output.unavailable",
+                        "Local playback lost its output device. Reopening the output.",
+                    )
+                    .cause(error),
+                )
+                .await;
                 match audio_player
                     .as_mut()
                     .map(|player| player.recover_output_device(current_timestamp_micros()))
@@ -4845,22 +5599,46 @@ async fn handle_audio_player_events(
                     Some(Ok(true)) => {
                         send_status(
                             ui,
-                            "audio output reopened and playback reattached".to_string(),
+                            Event::info(
+                                "output.recovered",
+                                "Audio output reopened and local playback was reattached.",
+                            )
+                            .recovers("output.unavailable"),
                         )
                         .await;
                     }
                     Some(Ok(false)) => {
-                        send_status(ui, "audio output reopened".to_string()).await;
+                        send_status(
+                            ui,
+                            Event::info("output.recovered", "Audio output reopened.")
+                                .recovers("output.unavailable"),
+                        )
+                        .await;
                     }
                     Some(Err(err)) => {
-                        send_status(ui, format!("audio output recovery failed: {err:#}")).await;
+                        send_status(
+                            ui,
+                            Event::warn(
+                                "output.unavailable",
+                                "The local output could not reopen. Recovery will retry.",
+                            )
+                            .cause(&err),
+                        )
+                        .await;
                     }
                     None => {
-                        send_status(ui, "audio output unavailable".to_string()).await;
+                        send_status(
+                            ui,
+                            Event::warn(
+                                "output.unavailable",
+                                "No usable audio output is available on this device.",
+                            ),
+                        )
+                        .await;
                     }
                 }
             }
-            player::AudioPlayerEvent::OutputDeviceChanged { previous, current } => {
+            player::AudioPlayerEvent::OutputDeviceChanged { .. } => {
                 if audio_player
                     .as_ref()
                     .and_then(|player| player.current_track_id())
@@ -4869,21 +5647,18 @@ async fn handle_audio_player_events(
                     *audio_player = None;
                     send_status(
                         ui,
-                        format!(
-                            "audio output device changed from {} to {} while idle; will reopen on playback",
-                            previous.as_deref().unwrap_or("none"),
-                            current.as_deref().unwrap_or("none")
-                        ),
+                        Event::detail(
+                            "output.changed_idle",
+                            "The output device changed while idle. Playback will open the new device."),
                     )
                     .await;
                     continue;
                 }
                 send_status(
                     ui,
-                    format!(
-                        "audio output device changed from {} to {}; reopening output",
-                        previous.as_deref().unwrap_or("none"),
-                        current.as_deref().unwrap_or("none")
+                    Event::info(
+                        "output.changed",
+                        "The output device changed. Reattaching local playback.",
                     ),
                 )
                 .await;
@@ -4894,18 +5669,42 @@ async fn handle_audio_player_events(
                     Some(Ok(true)) => {
                         send_status(
                             ui,
-                            "audio output reopened and playback reattached".to_string(),
+                            Event::info(
+                                "output.recovered",
+                                "Audio output reopened and local playback was reattached.",
+                            )
+                            .recovers("output.unavailable"),
                         )
                         .await;
                     }
                     Some(Ok(false)) => {
-                        send_status(ui, "audio output reopened".to_string()).await;
+                        send_status(
+                            ui,
+                            Event::info("output.recovered", "Audio output reopened.")
+                                .recovers("output.unavailable"),
+                        )
+                        .await;
                     }
                     Some(Err(err)) => {
-                        send_status(ui, format!("audio output recovery failed: {err:#}")).await;
+                        send_status(
+                            ui,
+                            Event::warn(
+                                "output.unavailable",
+                                "The local output could not reopen. Recovery will retry.",
+                            )
+                            .cause(&err),
+                        )
+                        .await;
                     }
                     None => {
-                        send_status(ui, "audio output unavailable".to_string()).await;
+                        send_status(
+                            ui,
+                            Event::warn(
+                                "output.unavailable",
+                                "No usable audio output is available on this device.",
+                            ),
+                        )
+                        .await;
                     }
                 }
             }
@@ -4916,7 +5715,15 @@ async fn handle_audio_player_events(
                 if music.playback_state().is_some_and(|state| {
                     playback_state_matches_track(state, &session_id, &track_id)
                 }) {
-                    send_status(ui, format!("local stream ended for {track_id}")).await;
+                    send_status(
+                        ui,
+                        Event::detail(
+                            "playback.ended_local",
+                            "This device reached the end of the track.",
+                        )
+                        .reference("track", &track_id),
+                    )
+                    .await;
                 }
             }
         }
@@ -5067,7 +5874,14 @@ async fn maybe_pause_for_buffer_health_loss(
             }
             send_status(
                 ui,
-                format!("buffer majority lost ({healthy}/{threshold}); waiting to resume"),
+                Event::warn(
+                    "playback.quorum_lost",
+                    format!("Room playback paused for buffering at {}. {healthy} of {} listeners have enough audio and {threshold} are required.",display_position(position_ms),expected.len()))
+                    .reference("session",&current.session_id)
+                    .field("healthy",healthy)
+                    .field("required",threshold)
+                    .field("position_ms",position_ms)
+                    .field("low_watermark_ms",media_cache::LOW_WATERMARK_MS.min(track.duration_ms.saturating_sub(position_ms))),
             )
             .await;
             begin_buffer_operation(
@@ -5121,7 +5935,16 @@ async fn handle_local_leader_audio_failure(
             &cancel.reason,
         )?;
         let _ = ui.send(UiEvent::Playback(None)).await;
-        send_status(ui, format!("playback canceled: {reason}")).await;
+        send_status(
+            ui,
+            Event::error(
+                "playback.leader_failed",
+                "The playback leader stopped the failed track.",
+            )
+            .reference("session", &state.session_id)
+            .cause(reason),
+        )
+        .await;
         return Ok(());
     }
 
@@ -5134,7 +5957,16 @@ async fn handle_local_leader_audio_failure(
         send_playback_view(ui, &idle).await;
     }
 
-    send_status(ui, reason.to_string()).await;
+    send_status(
+        ui,
+        Event::error(
+            "playback.leader_failed",
+            "The playback leader stopped the failed track.",
+        )
+        .reference("session", &state.session_id)
+        .cause(reason),
+    )
+    .await;
     Ok(())
 }
 
@@ -5186,7 +6018,17 @@ async fn handle_buffer_prepare_failure(
                 &reason,
             )?;
             let _ = ui.send(UiEvent::PlaybackBuffer(None)).await;
-            send_status(ui, format!("buffer canceled: {reason}")).await;
+            send_status(
+                ui,
+                Event::error(
+                    "playback.prepare_abandoned",
+                    "Preparation failed. The leader is advancing the queue.",
+                )
+                .reference("operation", &operation.operation_id)
+                .cause(&reason)
+                .recovers("playback.waiting"),
+            )
+            .await;
             if matches!(operation.kind, PlaybackBufferOperationKind::Start) {
                 remove_buffer_queue_item(music, &operation);
                 publish_queue_state(swarm, topic, targets, music, local_peer_id)?;
@@ -5249,6 +6091,30 @@ async fn handle_buffer_prepare_failure(
     Ok(())
 }
 
+fn buffer_action(kind: &PlaybackBufferOperationKind) -> &'static str {
+    match kind {
+        PlaybackBufferOperationKind::Start => "Start",
+        PlaybackBufferOperationKind::Resume => "Resume",
+        PlaybackBufferOperationKind::Seek => "Seek",
+    }
+}
+
+fn prepare_wait(op: &BufferOperation) -> Event {
+    let count = op.expected_peers.len();
+    let threshold = majority_threshold(count);
+    let ready = op
+        .statuses
+        .values()
+        .filter(|s| s.status == PlaybackBufferStatusKind::Ready)
+        .count();
+    let position = op.state.position_ms;
+    let title = safe_label(playback_state_title(&op.state));
+    Event::info(
+        "playback.waiting",
+        format!("{} at {} is waiting for audio for “{title}”. {ready} of {count} listeners ready, {threshold} required.",buffer_action(&op.kind),display_position(position)))
+        .reference("operation",&op.operation_id).field("position_ms",position).field("expected",count).field("ready",ready).field("required",threshold)
+}
+
 async fn resolve_buffer_operation(
     buffer: &mut BufferCoordinator,
     music: &mut MusicState,
@@ -5276,6 +6142,7 @@ async fn resolve_buffer_operation(
             && !(transitioning && swarm.elected_after_loss(&operation.state.leader_peer_id)))
             || (!transitioning && !swarm.members().contains(&operation.state.leader_peer_id))
         {
+            let id = operation.operation_id.clone();
             buffer.clear();
             if let Some(player) = audio_player.as_mut() {
                 player.stop();
@@ -5283,7 +6150,12 @@ async fn resolve_buffer_operation(
             let _ = ui.send(UiEvent::PlaybackBuffer(None)).await;
             send_status(
                 ui,
-                "playback preparation expired while waiting for its leader".into(),
+                Event::warn(
+                    "playback.leader_expired",
+                    "Preparation expired while waiting for the leader. Local playback stopped.",
+                )
+                .reference("operation", &id)
+                .recovers("playback.waiting"),
             )
             .await;
         }
@@ -5334,7 +6206,11 @@ async fn resolve_buffer_operation(
                     }
                     send_status(
                         ui,
-                        "buffer quorum ready; waiting for local prepared audio".to_string(),
+                        Event::detail(
+                            "playback.wait_local",
+                            "A majority is ready. The leader is still preparing its own audio.",
+                        )
+                        .reference("operation", &operation.operation_id),
                     )
                     .await;
                 }
@@ -5407,7 +6283,11 @@ async fn resolve_buffer_operation(
                     }
                     send_status(
                         ui,
-                        "buffer quorum ready; waiting for local prepared audio".to_string(),
+                        Event::detail(
+                            "playback.wait_local",
+                            "A majority is ready. The leader is still preparing its own audio.",
+                        )
+                        .reference("operation", &operation.operation_id),
                     )
                     .await;
                 }
@@ -5416,9 +6296,27 @@ async fn resolve_buffer_operation(
             }
             let _ = buffer.cancel(&operation.operation_id);
             let _ = ui.send(UiEvent::PlaybackBuffer(None)).await;
+            if operation.kind == PlaybackBufferOperationKind::Resume {
+                send_status(
+                    ui,
+                    Event::info(
+                        "playback.quorum_recovered",
+                        "Enough listeners have buffered audio again. Room playback is resuming.",
+                    )
+                    .reference("session", &operation.state.session_id)
+                    .only_on_recovery("playback.quorum_lost"),
+                )
+                .await;
+            }
             send_status(
                 ui,
-                format!("buffer quorum ready ({ready} ready, {threshold} required)"),
+                Event::info(
+                    "playback.committed",
+                    format!("Playback started at {}. {ready} listeners are ready and {threshold} are required.",display_position(operation.state.position_ms)))
+                    .reference("operation",&operation.operation_id)
+                    .field("ready",ready)
+                    .field("required",threshold)
+                    .recovers("playback.waiting"),
             )
             .await;
         }
@@ -5437,6 +6335,21 @@ async fn resolve_buffer_operation(
                 ),
                 _ => unreachable!(),
             };
+            let cause = match quorum {
+                BufferQuorum::TimedOut { .. } => "The preparation deadline expired",
+                _ => "Too many listeners failed to prepare audio",
+            };
+            let view = operation.view(&local_peer_id.to_string(), now);
+            send_status(
+                ui,
+                Event::warn(
+                    "playback.quorum_failed",
+                    format!("{cause} for {} at {}. {} of {} listeners ready, {} required. Advancing the queue.", buffer_action(&operation.kind).to_lowercase(),display_position(operation.state.position_ms), view.ready,view.eligible_peers,view.threshold))
+                    .reference("operation",&operation.operation_id)
+                    .field("ready",view.ready)
+                    .field("required",view.threshold)
+                    .recovers("playback.waiting"),
+            ).await;
             let state = operation.state.clone();
             handle_buffer_prepare_failure(
                 buffer,
@@ -5624,10 +6537,15 @@ async fn mark_local_audio_session_failed(
 
     send_status(
         ui,
-        format!(
-            "local audio unavailable for {}: {reason}",
-            playback_state_title(state)
-        ),
+        Event::error(
+            "playback.listener_failed",
+            format!(
+                "Local playback stopped for “{}”. The room session continues.",
+                safe_label(playback_state_title(state))
+            ),
+        )
+        .reference("session", &state.session_id)
+        .cause(&reason),
     )
     .await;
 }
@@ -5714,7 +6632,6 @@ async fn begin_buffer_operation(
     local_peer_id: PeerId,
     ui: &mpsc::Sender<UiEvent>,
 ) -> Result<()> {
-    let title = item.track.title.clone();
     let now = current_timestamp_micros();
     let operation_id = format!("{local_peer_id}:{now}:buffer:{:?}", kind);
     let takeover = buffer.active().filter(|op| {
@@ -5807,7 +6724,7 @@ async fn begin_buffer_operation(
         send_status(ui, status).await;
     }
     send_buffer_view(ui, buffer, local_peer_id).await;
-    send_status(ui, format!("buffering {title}")).await;
+    send_status(ui, prepare_wait(&operation)).await;
 
     let Some(track) = state.track.as_ref() else {
         return Ok(());
@@ -5898,7 +6815,11 @@ async fn stop_current_playback(
     let state = music.stop_current_playback(local_peer_id, current_timestamp_micros());
     publish_playback_state(swarm, topic, targets, &state)?;
     send_playback_view(ui, &state).await;
-    send_status(ui, reason.to_string()).await;
+    send_status(
+        ui,
+        Event::info("playback.stopped", "Room playback stopped.").label("reason", reason),
+    )
+    .await;
     Ok(())
 }
 
@@ -5919,7 +6840,14 @@ async fn propose_or_execute_vote(
     ui: &mpsc::Sender<UiEvent>,
 ) -> Result<()> {
     if music.active_vote.is_some() {
-        send_status(ui, "another vote is already active".to_string()).await;
+        send_status(
+            ui,
+            Event::warn(
+                "vote.already_open",
+                "Finish the current vote before opening another.",
+            ),
+        )
+        .await;
         return Ok(());
     }
 
@@ -5927,7 +6855,10 @@ async fn propose_or_execute_vote(
     if matches!(action, VoteAction::Remove { .. }) && eligible_peers.len() < 2 {
         send_status(
             ui,
-            "removing another requester’s song requires a vote from another room member".into(),
+            Event::warn(
+                "vote.independent_required",
+                "Removing another listener’s song requires a ballot from another room member.",
+            ),
         )
         .await;
         return Ok(());
@@ -5943,7 +6874,15 @@ async fn propose_or_execute_vote(
         created_at_micros: now,
     };
     if let Some(reason) = music.stale_vote_reason(&proposal) {
-        send_status(ui, format!("vote not started: {reason}")).await;
+        send_status(
+            ui,
+            Event::info(
+                "vote.stale",
+                "The vote no longer applies to the current room state.",
+            )
+            .label("reason", reason),
+        )
+        .await;
         return Ok(());
     }
 
@@ -5965,12 +6904,14 @@ async fn propose_or_execute_vote(
     send_vote_view(ui, music, threshold, room_peer_count, local_peer_id).await;
     send_status(
         ui,
-        format!(
-            "started vote: {} ({}/{})",
-            describe_vote_action(&proposal.action, &music.queue),
-            approval_count,
-            threshold
-        ),
+        Event::info(
+            "vote.opened",
+            format!(
+                "Opened a vote to {}. {approval_count} approvals so far, {threshold} required.",
+                describe_vote_action(&proposal.action, &music.queue)
+            ),
+        )
+        .reference("vote", &proposal.vote_id),
     )
     .await;
 
@@ -6013,17 +6954,29 @@ async fn cast_vote(
             .eligible_peers
             .contains(&local_peer_id.to_string())
     }) {
-        send_status(ui, "you joined after this vote opened".into()).await;
+        send_status(
+            ui,
+            Event::warn(
+                "vote.ineligible",
+                "Only listeners present when the vote opened can cast a ballot.",
+            ),
+        )
+        .await;
         return Ok(());
     }
     let Some(vote_outcome) = music.cast_vote(local_peer_id.to_string(), approve) else {
-        send_status(ui, "no active vote".to_string()).await;
+        send_status(ui, Event::warn("vote.missing", "There is no open vote.")).await;
         return Ok(());
     };
     let vote_id = match vote_outcome {
         VoteCastOutcome::Accepted { vote_id } => vote_id,
         VoteCastOutcome::Duplicate { vote_id } => {
-            send_status(ui, format!("already voted on {vote_id}")).await;
+            send_status(
+                ui,
+                Event::warn("vote.already_cast", "Your ballot was already recorded.")
+                    .reference("vote", &vote_id),
+            )
+            .await;
             return Ok(());
         }
     };
@@ -6031,7 +6984,9 @@ async fn cast_vote(
     publish_vote_ballot(swarm, topic, targets, &vote_id, local_peer_id, approve)?;
     send_status(
         ui,
-        format!("voted {} on {vote_id}", if approve { "yes" } else { "no" }),
+        Event::detail("vote.ballot", "Your ballot was recorded.")
+            .reference("vote", &vote_id)
+            .field("approved", approve),
     )
     .await;
     send_vote_view(
@@ -6102,10 +7057,14 @@ async fn resolve_active_vote(
         VoteResolution::Passed(proposal) => {
             send_status(
                 ui,
-                format!(
-                    "vote passed: {}",
-                    describe_vote_action(&proposal.action, &music.queue)
-                ),
+                Event::info(
+                    "vote.passed",
+                    format!(
+                        "The room voted to {}.",
+                        describe_vote_action(&proposal.action, &music.queue)
+                    ),
+                )
+                .reference("vote", &proposal.vote_id),
             )
             .await;
             proposal
@@ -6113,10 +7072,14 @@ async fn resolve_active_vote(
         VoteResolution::Rejected(proposal) => {
             send_status(
                 ui,
-                format!(
-                    "vote rejected: {}",
-                    describe_vote_action(&proposal.action, &music.queue)
-                ),
+                Event::info(
+                    "vote.rejected",
+                    format!(
+                        "The room rejected the proposal to {}.",
+                        describe_vote_action(&proposal.action, &music.queue)
+                    ),
+                )
+                .reference("vote", &proposal.vote_id),
             )
             .await;
             return Ok(());
@@ -6124,7 +7087,15 @@ async fn resolve_active_vote(
     };
 
     if let Some(reason) = music.stale_vote_reason(&proposal) {
-        send_status(ui, format!("vote discarded: {reason}")).await;
+        send_status(
+            ui,
+            Event::info(
+                "vote.stale",
+                "The vote no longer applies to the current room state.",
+            )
+            .label("reason", reason),
+        )
+        .await;
         return Ok(());
     }
 
@@ -6232,7 +7203,11 @@ async fn execute_vote_action(
                 music.stop_current_playback_for_vote(actor_peer_id, proposal.created_at_micros);
             publish_playback_state_if_local_source(swarm, topic, targets, &state, local_peer_id)?;
             send_playback_view(ui, &state).await;
-            send_status(ui, "skipped".to_string()).await;
+            send_status(
+                ui,
+                Event::info("playback.skipped", "The room skipped the current track."),
+            )
+            .await;
             if proposal.proposer == local_peer_id.to_string() {
                 start_next_if_idle(
                     music,
@@ -6300,12 +7275,24 @@ async fn execute_vote_action(
                 publish_queue_snapshot(swarm, topic, targets, local_peer_id, music)?;
                 send_queue_view(ui, local_peer_id, music).await;
                 if let Some(item) = removed {
-                    send_status(ui, format!("removed {}", item.track.title)).await;
+                    send_status(
+                        ui,
+                        Event::info(
+                            "queue.removed",
+                            format!(
+                                "Removed “{}” from the queue.",
+                                safe_label(&item.track.title)
+                            ),
+                        ),
+                    )
+                    .await;
                 }
             } else {
                 send_status(
                     ui,
-                    "vote discarded: queue item is no longer available".to_string(),
+                    Event::info(
+                        "vote.target_gone",
+                        "The voted change was discarded because the song has already left the queue."),
                 )
                 .await;
             }
@@ -6318,12 +7305,21 @@ async fn execute_vote_action(
                     music.mark_queue_vote_applied(proposal.created_at_micros);
                     publish_queue_snapshot(swarm, topic, targets, local_peer_id, music)?;
                     send_queue_view(ui, local_peer_id, music).await;
-                    send_status(ui, format!("moved queue item to #{}", to_index + 1)).await;
+                    send_status(
+                        ui,
+                        Event::info(
+                            "queue.moved",
+                            format!("Moved the song to queue position {}.", to_index + 1),
+                        ),
+                    )
+                    .await;
                 }
             } else {
                 send_status(
                     ui,
-                    "vote discarded: queue item is no longer available".to_string(),
+                    Event::info(
+                        "vote.target_gone",
+                        "The voted change was discarded because the song has already left the queue."),
                 )
                 .await;
             }
@@ -6370,53 +7366,6 @@ fn publish_vote_ballot(
             nonce: new_nonce(local_peer_id),
         },
     )
-}
-
-async fn send_queue_status(
-    ui: &mpsc::Sender<UiEvent>,
-    playback_state: Option<&PlaybackState>,
-    queue: &VecDeque<QueueItem>,
-    operation: Option<&BufferOperation>,
-) {
-    let preparing = operation.filter(|op| op.kind == PlaybackBufferOperationKind::Start);
-    if let Some(track) = preparing.and_then(|op| op.state.track.as_ref()) {
-        send_status(ui, format!("preparing {}", track.title)).await;
-    } else if let Some(track) = playback_state.and_then(|state| state.track.as_ref()) {
-        send_status(ui, format!("now: {}", track.title)).await;
-    } else {
-        send_status(ui, "now: idle".to_string()).await;
-    }
-
-    let reserved = preparing.and_then(|op| op.queue_item_id.as_ref());
-    let queue: Vec<_> = queue
-        .iter()
-        .filter(|item| Some(&item.item_id) != reserved)
-        .collect();
-    if queue.is_empty() {
-        send_status(ui, "queue is empty".to_string()).await;
-        return;
-    }
-
-    for (index, item) in queue.iter().take(3).enumerate() {
-        send_status(
-            ui,
-            format!(
-                "#{} {} ({})",
-                index + 1,
-                item.track.title,
-                short_peer(&item.requested_by)
-            ),
-        )
-        .await;
-    }
-    if queue.len() > 3 {
-        send_status(ui, format!("... and {} more", queue.len() - 3)).await;
-    }
-}
-
-fn short_peer(peer_id: &str) -> String {
-    let start = peer_id.char_indices().rev().nth(7).map_or(0, |(i, _)| i);
-    peer_id[start..].to_owned()
 }
 
 fn publish_playback_state(
@@ -6553,16 +7502,31 @@ fn publish_playback_buffer_status(
 fn describe_buffer_publish_result(
     action: &str,
     result: Result<RoomPublishOutcome>,
-) -> Option<String> {
+) -> Option<Event> {
     match result {
         Ok(RoomPublishOutcome::Published) => None,
-        Ok(RoomPublishOutcome::NoSubscribers) => {
-            Some(format!("{action} not sent: no gossipsub subscribers"))
-        }
-        Ok(RoomPublishOutcome::Congested) => {
-            Some(format!("{action} delayed: gossipsub peer queues are full"))
-        }
-        Err(err) => Some(format!("{action} failed: {err:#}")),
+        Ok(RoomPublishOutcome::NoSubscribers) => Some(
+            Event::detail(
+                "sync.buffer_no_route",
+                "Buffer coordination is waiting for a room subscriber.",
+            )
+            .label("action", action),
+        ),
+        Ok(RoomPublishOutcome::Congested) => Some(
+            Event::warn(
+                "sync.buffer_congested",
+                "Buffer coordination is delayed because peer queues are full.",
+            )
+            .label("action", action),
+        ),
+        Err(err) => Some(
+            Event::warn(
+                "sync.buffer_publish_failed",
+                "Could not publish a buffer coordination update.",
+            )
+            .label("action", action)
+            .cause(&err),
+        ),
     }
 }
 
@@ -6667,10 +7631,27 @@ async fn abandon_local_buffer_operation(
         local_peer_id,
         reason,
     ) {
-        send_status(ui, format!("buffer cancel not sent: {err:#}")).await;
+        send_status(
+            ui,
+            Event::warn(
+                "playback.cancel_failed",
+                "Could not announce a canceled preparation.",
+            )
+            .cause(&err),
+        )
+        .await;
     }
     let _ = ui.send(UiEvent::PlaybackBuffer(None)).await;
-    send_status(ui, format!("buffer canceled: {reason}")).await;
+    send_status(
+        ui,
+        Event::detail(
+            "playback.superseded",
+            "Another playback action superseded this preparation.",
+        )
+        .reference("operation", &operation.operation_id)
+        .recovers("playback.waiting"),
+    )
+    .await;
 }
 
 fn cancel_local_pending_playback(
@@ -6711,13 +7692,11 @@ async fn maybe_start_pending_playback(
         send_playback_view(ui, &start.state).await;
         send_status(
             ui,
-            format!(
-                "starting playback in {:.1}s ({}, {}/{})",
-                MUSIC_START_DELAY.as_secs_f32(),
-                start.reason,
-                start.ready,
-                start.expected
-            ),
+            Event::info("playback.scheduled", "Playback is scheduled to start.")
+                .field("ready", start.ready)
+                .field("expected", start.expected)
+                .field("delay_ms", MUSIC_START_DELAY.as_millis() as u64)
+                .label("reason", start.reason),
         )
         .await;
     }
@@ -6743,25 +7722,48 @@ async fn apply_playback_prepare(
     send_playback_view(ui, state).await;
     if let Some(invalidated_vote) = invalidated_vote {
         let _ = ui.send(UiEvent::Vote(None)).await;
-        send_status(ui, invalidated_vote.reason.to_string()).await;
+        send_status(
+            ui,
+            Event::info(
+                "vote.invalidated",
+                "A playback change closed the pending vote.",
+            )
+            .label("reason", invalidated_vote.reason),
+        )
+        .await;
     }
 
     let Some(track) = &state.track else {
         return Ok(true);
     };
 
-    send_status(ui, format!("preparing {}", track.title)).await;
+    send_status(
+        ui,
+        Event::detail("playback.preparing", "Preparing audio for this listener.")
+            .label("track", &track.title),
+    )
+    .await;
     if !ensure_audio_output(audio_player, open_output, ui, "playback prepare").await {
         send_status(
             ui,
-            "audio output unavailable locally; confirming prepare so the room can continue"
-                .to_string(),
+            Event::detail(
+                "output.ready_without_device",
+                "Reported ready so other listeners can continue while local output is unavailable.",
+            ),
         )
         .await;
         return Ok(true);
     }
 
-    send_status(ui, format!("streaming {}", track.title)).await;
+    send_status(
+        ui,
+        Event::detail(
+            "playback.streaming",
+            "Opened the audio stream for this listener.",
+        )
+        .label("track", &track.title),
+    )
+    .await;
     if let Some(player) = audio_player.as_mut() {
         local_media.prepare_stream(
             player,
@@ -6796,9 +7798,23 @@ async fn apply_playback_cancel(
     let _ = ui.send(UiEvent::Playback(None)).await;
     if let Some(invalidated_vote) = invalidated_vote {
         let _ = ui.send(UiEvent::Vote(None)).await;
-        send_status(ui, invalidated_vote.reason.to_string()).await;
+        send_status(
+            ui,
+            Event::info(
+                "vote.invalidated",
+                "A playback change closed the pending vote.",
+            )
+            .label("reason", invalidated_vote.reason),
+        )
+        .await;
     }
-    send_status(ui, format!("playback canceled: {reason}")).await;
+    send_status(
+        ui,
+        Event::detail("playback.remote_stopped", "The leader canceled playback.")
+            .reference("session", session_id)
+            .cause(reason),
+    )
+    .await;
 }
 
 fn sync_loaded_player_to_state(
@@ -6889,7 +7905,15 @@ async fn apply_remote_playback_state(
         send_playback_view(ui, state).await;
         if let Some(invalidated_vote) = invalidated_vote {
             let _ = ui.send(UiEvent::Vote(None)).await;
-            send_status(ui, invalidated_vote.reason.to_string()).await;
+            send_status(
+                ui,
+                Event::info(
+                    "vote.invalidated",
+                    "A playback change closed the pending vote.",
+                )
+                .label("reason", invalidated_vote.reason),
+            )
+            .await;
         }
         return Ok(());
     }
@@ -6898,7 +7922,15 @@ async fn apply_remote_playback_state(
     send_playback_view(ui, state).await;
     if let Some(invalidated_vote) = invalidated_vote {
         let _ = ui.send(UiEvent::Vote(None)).await;
-        send_status(ui, invalidated_vote.reason.to_string()).await;
+        send_status(
+            ui,
+            Event::info(
+                "vote.invalidated",
+                "A playback change closed the pending vote.",
+            )
+            .label("reason", invalidated_vote.reason),
+        )
+        .await;
     }
 
     if let Some(track) = &state.track {
@@ -6906,7 +7938,15 @@ async fn apply_remote_playback_state(
             if player.current_track_id() != Some(track.track_id.as_str())
                 || player.current_session_id() != Some(state.session_id.as_str())
             {
-                send_status(ui, format!("streaming {}", track.title)).await;
+                send_status(
+                    ui,
+                    Event::detail(
+                        "playback.streaming",
+                        "Opened the audio stream for this listener.",
+                    )
+                    .label("track", &track.title),
+                )
+                .await;
                 local_media.prepare_stream(
                     player,
                     client,
@@ -7006,8 +8046,8 @@ fn new_vote_id(peer_id: PeerId, created_at_micros: i64) -> String {
     format!("v-{peer_id}-{created_at_micros}-{:x}", hasher.finish())
 }
 
-async fn send_status(ui: &mpsc::Sender<UiEvent>, status: String) {
-    let _ = ui.send(UiEvent::Status(status)).await;
+async fn send_status(ui: &mpsc::Sender<UiEvent>, event: Event) {
+    let _ = ui.send(UiEvent::Log(event)).await;
 }
 
 async fn send_peer_views(
@@ -7309,14 +8349,13 @@ mod tests {
     async fn wait_for_tcp_listen_addr(backend: &mut TestBackend) -> Multiaddr {
         backend
             .recv_matching(Duration::from_secs(5), |event| match event {
-                UiEvent::Status(status) => status
-                    .strip_prefix("listening on ")
-                    .and_then(|address| address.parse::<Multiaddr>().ok())
-                    .filter(|address| {
+                UiEvent::TestListenAddress(address) => {
+                    address.parse::<Multiaddr>().ok().filter(|address| {
                         address
                             .iter()
                             .any(|protocol| matches!(protocol, libp2p::multiaddr::Protocol::Tcp(_)))
-                    }),
+                    })
+                }
                 _ => None,
             })
             .await
@@ -7522,7 +8561,7 @@ mod tests {
         let mut bridge = test_network(config("bridge", vec![relay.clone()], vec![]));
         let bridge_id = wait_for_local_peer(&mut bridge).await;
         bridge.recv_matching(Duration::from_secs(12), |e| {
-            matches!(e, UiEvent::Status(s) if s.starts_with("listening on") && s.contains("p2p-circuit")).then_some(())
+            matches!(e, UiEvent::Log(e) if e.code == "network.listening" && e.details["circuit"] == true).then_some(())
         }).await;
         let seed = relay
             .with(libp2p::multiaddr::Protocol::P2pCircuit)
@@ -7627,7 +8666,7 @@ mod tests {
         };
         let mut west = test_network(config("west", vec![endpoint.clone()], vec![]));
         let id = wait_for_local_peer(&mut west).await;
-        west.recv_matching(Duration::from_secs(12),|e|matches!(e,UiEvent::Status(s) if s.starts_with("listening on") && s.contains("p2p-circuit")).then_some(())).await;
+        west.recv_matching(Duration::from_secs(12),|e|matches!(e,UiEvent::Log(e) if e.code == "network.listening" && e.details["circuit"] == true).then_some(())).await;
         let target = endpoint
             .with(libp2p::multiaddr::Protocol::P2pCircuit)
             .with(libp2p::multiaddr::Protocol::P2p(id));
@@ -7655,9 +8694,9 @@ mod tests {
         tokio::spawn(async move { while west.events.recv().await.is_some() {} });
         let mut helper_events = helper.events;
         tokio::spawn(async move { while helper_events.recv().await.is_some() {} });
-        let west_disconnected = format!("disconnected {id}");
+        let peer_ref = crate::diagnostics::short_ref(id);
         east.recv_matching(Duration::from_secs(110), |e| {
-            matches!(e,UiEvent::Status(s) if s==west_disconnected).then_some(())
+            matches!(e,UiEvent::Log(s) if s.code=="network.last_link_closed" && s.details["peer"]==peer_ref).then_some(())
         })
         .await;
         west.commands
@@ -7667,9 +8706,8 @@ mod tests {
         wait_for_history_text(&mut east, "over repaired peer path").await;
         helper.task.abort();
         // This seed is the only available transport once the helper exits.
-        let reconnected = format!("connected {id} via relay");
         east.recv_matching(Duration::from_secs(45), |e| {
-            matches!(e, UiEvent::Status(s) if s == reconnected).then_some(())
+            matches!(e, UiEvent::Log(s) if s.code=="network.circuit_connected" && s.details["peer"]==peer_ref).then_some(())
         })
         .await;
         west.commands
@@ -8030,8 +9068,7 @@ mod tests {
         );
         listener
             .recv_matching(Duration::from_secs(6), |e| {
-                matches!(e,UiEvent::Status(message) if message=="Waiting for an audio source")
-                    .then_some(())
+                matches!(e,UiEvent::Log(e) if e.code=="media.source_missing").then_some(())
             })
             .await;
         second.abort();
@@ -8574,6 +9611,46 @@ mod tests {
     }
 
     #[test]
+    fn seek_log_reports_the_requested_position_and_the_signed_electorate() {
+        let leader = peer_id();
+        let state = playback_state(leader, false, 195_000, 0, 600_000);
+        let id = format!("{leader}:session:seek");
+        let mut buffer = BufferCoordinator::new();
+        let now = Instant::now();
+        buffer.start_leader_operation(
+            id.clone(),
+            state,
+            PlaybackBufferOperationKind::Seek,
+            None,
+            HashSet::from([
+                leader.to_string(),
+                peer_id().to_string(),
+                peer_id().to_string(),
+            ]),
+            now + BUFFER_OPERATION_TIMEOUT,
+        );
+        buffer.mark_status(
+            &id,
+            "session",
+            &leader.to_string(),
+            PlaybackBufferStatusKind::Ready,
+            Some(207_000),
+            None,
+            now,
+        );
+        let e = prepare_wait(buffer.active().unwrap());
+        assert!(e.message.contains("Seek at 03:15"));
+        assert!(e.message.contains("1 of 3 listeners ready, 2 required"));
+        assert_eq!(e.details["position_ms"], 195000);
+        assert_eq!(e.details["operation"], crate::diagnostics::short_ref(id));
+        assert!(
+            !serde_json::to_string(&e)
+                .unwrap()
+                .contains(&leader.to_string())
+        );
+    }
+
+    #[test]
     fn stream_event_matching_accepts_only_active_buffer_operation() {
         let leader = peer_id();
         let mut buffer = BufferCoordinator::new();
@@ -8759,7 +9836,7 @@ mod tests {
         assert!(!music.can_start_next());
         assert!(matches!(ui_rx.recv().await, Some(UiEvent::Playback(None))));
         assert!(
-            matches!(ui_rx.recv().await, Some(UiEvent::Status(status)) if status.contains("decode failed"))
+            matches!(ui_rx.recv().await, Some(UiEvent::Log(e)) if e.code=="playback.listener_failed" && e.details["cause"]=="Audio decoding failed")
         );
     }
 

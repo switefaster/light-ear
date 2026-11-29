@@ -1300,8 +1300,7 @@ h2 {
   border-radius: 10px;
   box-shadow: 0 24px 68px var(--shadow);
 }
-.settings-dialog[open] { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; }
-.settings-credit { padding: 6px 14px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; }
+.settings-dialog[open] { display: grid; grid-template-rows: auto minmax(0, 1fr); }
 .settings-dialog::backdrop { background: rgba(17,20,15,.55); }
 .settings-layout { display: grid; grid-template-columns: 182px minmax(0, 1fr); min-height: 0; }
 .settings-nav { display: flex; flex-direction: column; gap: 4px; padding: 14px 9px; background: var(--paper); border-right: 1px solid var(--line); }
@@ -1332,9 +1331,15 @@ h2 {
 .settings-log .log-list { flex: 1; min-height: 75px; }
 .zoom-level { min-width: 4ch; color: var(--muted); text-align: center; font: 11px var(--mono); }
 
+.log-file-actions, .log-details { display: flex; gap: 6px 12px; flex-wrap: wrap; align-items: center; }
+.log-file-actions .btn { font-size: 12px; }
+.log-diagnostic-toggle { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; }
+.log-diagnostic-toggle input { width: auto; height: auto; }
+.log-details { font: 11px var(--mono); color: var(--muted); overflow-wrap: anywhere; }
+
 .log-toolbar {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 150px auto;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   gap: 10px;
   align-items: center;
 }
@@ -1373,76 +1378,6 @@ h2 {
   font-size: 12px;
 }
 
-.log-export-button {
-  height: 40px;
-  white-space: nowrap;
-}
-
-.log-export-status {
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-
-.log-summary {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
-}
-
-.log-chip {
-  min-width: 0;
-  padding: 6px 8px;
-  border: 1px solid #d0c1a8;
-  border-radius: 8px;
-  font-family: var(--mono);
-  font-size: 11px;
-  font-weight: 900;
-  text-align: center;
-}
-
-.log-chip::before {
-  margin-right: 5px;
-}
-
-.log-chip.error {
-  color: #7b2d24;
-  border-color: rgba(189, 77, 61, 0.32);
-  background: rgba(189, 77, 61, 0.12);
-}
-
-.log-chip.error::before {
-  content: "ERR";
-}
-
-.log-chip.warn {
-  color: #644710;
-  border-color: rgba(211, 154, 32, 0.34);
-  background: rgba(211, 154, 32, 0.15);
-}
-
-.log-chip.warn::before {
-  content: "WRN";
-}
-
-.log-chip.success {
-  color: #134f39;
-  border-color: rgba(47, 159, 120, 0.34);
-  background: rgba(47, 159, 120, 0.15);
-}
-
-.log-chip.success::before {
-  content: "OK";
-}
-
-.log-chip.info {
-  color: #27596a;
-  border-color: rgba(47, 135, 160, 0.32);
-  background: rgba(47, 135, 160, 0.12);
-}
-
-.log-chip.info::before {
-  content: "INF";
-}
 
 .topology-dialog {
   width: min(840px, calc(100% - 24px));
@@ -1527,13 +1462,12 @@ h2 {
   min-height: 0;
   max-height: none;
   overflow: auto;
-  padding-right: 1px;
-  scrollbar-width: none;
+  padding-right: 3px;
+  scrollbar-width: thin;
 }
 
-.log-list::-webkit-scrollbar {
-  display: none;
-}
+.log-list::-webkit-scrollbar { width: 6px; }
+.log-list::-webkit-scrollbar-thumb { background: var(--line); border-radius: 4px; }
 
 .log-entry {
   display: grid;
@@ -1554,9 +1488,6 @@ h2 {
   border-left-color: var(--amber);
 }
 
-.log-entry.log-success {
-  border-left-color: var(--green);
-}
 
 .log-entry.log-info {
   border-left-color: var(--cyan);
@@ -1579,9 +1510,9 @@ h2 {
 
 .log-entry p {
   overflow-wrap: anywhere;
-  color: #4f574a;
-  font-family: var(--mono);
-  font-size: 12px;
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 13px;
   line-height: 1.35;
 }
 
@@ -1840,9 +1771,8 @@ h2 {
   }
 
 
-  .log-toolbar { grid-template-columns: minmax(0, 1fr) auto; gap: 6px; }
+  .log-toolbar { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
   .log-search { grid-column: 1 / -1; }
-  .log-summary { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; }
 }
 
 @media (max-width: 520px) {

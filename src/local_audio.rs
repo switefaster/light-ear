@@ -2,7 +2,7 @@
 #[cfg(test)]
 pub(crate) mod tests;
 use crate::core::PlaybackTrack;
-use anyhow::{Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use libp2p::identity;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -17,7 +17,12 @@ use std::{
     },
     time::Instant,
 };
-use symphonia::core::{formats::FormatOptions, io::MediaSourceStream, probe::Hint};
+use symphonia::core::{
+    codecs::{CODEC_TYPE_AAC, CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CodecType},
+    formats::FormatOptions,
+    io::{MediaSourceStream, ReadBytes, SeekBuffered},
+    probe::Instantiate,
+};
 use tokio::sync::{mpsc, oneshot};
 
 pub(crate) const PIECE: usize = 64 * 1024;
@@ -236,6 +241,24 @@ impl symphonia::core::io::MediaSource for ScanInput {
         self.seekable.then_some(self.length)
     }
 }
+
+// The probe leaves the stream at the container marker, past any ID3 metadata.
+// Check both marker and codec: an MP3 track in a container cannot use raw MP3 frame offsets.
+fn local_format(marker: [u8; 4], codec: CodecType) -> Result<&'static str> {
+    match (&marker, codec) {
+        (b"ftyp", CODEC_TYPE_AAC) => Ok("m4a"),
+        (b"fLaC", CODEC_TYPE_FLAC) => Ok("flac"),
+        ([0xff, ..], CODEC_TYPE_MP3) => Ok("mp3"),
+        (b"RIFF", codec)
+            if symphonia::default::get_codecs()
+                .get_codec(codec)
+                .is_some_and(|c| c.short_name.starts_with("pcm")) =>
+        {
+            Ok("wav")
+        }
+        _ => bail!("unsupported audio format or codec; choose MP3, FLAC, PCM WAV, or AAC in M4A"),
+    }
+}
 #[derive(Debug)]
 pub(crate) struct Source {
     data: File,
@@ -260,19 +283,7 @@ impl Source {
         let metadata = data.metadata()?;
         let length = metadata.len();
         ensure!((1..=1 << 40).contains(&length), "unsupported audio length");
-        let format = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        ensure!(
-            matches!(format.as_str(), "mp3" | "wav" | "flac" | "m4a"),
-            "unsupported audio format"
-        );
-        let mut hint = Hint::new();
-        hint.with_extension(&format);
         let count = length.div_ceil(PIECE as u64);
-        let indexed = matches!(format.as_str(), "mp3" | "flac");
         let scan = Arc::new(Mutex::new(IndexInput {
             file: data,
             index: tempfile::tempfile()?,
@@ -282,33 +293,41 @@ impl Source {
             page_index: None,
             canceled: canceled.clone(),
         }));
-        let probe = || {
+        let stream = |pos, seekable| {
             let source = ScanInput {
                 input: scan.clone(),
-                pos: 0,
+                pos,
                 length,
-                seekable: !indexed,
+                seekable,
             };
-            let mss = MediaSourceStream::new(Box::new(source), Default::default());
-            symphonia::default::get_probe()
-                .format(&hint, mss, &FormatOptions::default(), &Default::default())
-                .map(|r| r.format)
+            MediaSourceStream::new(Box::new(source), Default::default())
         };
-        let mut reader = probe()?;
+        let mut input = stream(0, true);
+        let open_reader = loop {
+            let found = symphonia::default::get_probe().next(&mut input);
+            ensure!(!canceled.load(Ordering::Relaxed), "import canceled");
+            match found
+                .context("could not identify audio; choose MP3, FLAC, PCM WAV, or AAC in M4A")?
+            {
+                Instantiate::Format(open) => break open,
+                Instantiate::Metadata(open) => {
+                    open(&Default::default()).read_all(&mut input)?;
+                }
+            }
+        };
+        let container_start = input.pos();
+        let marker = input.read_quad_bytes()?;
+        if matches!(marker, [0xff, 0xf1, ..]) {
+            bail!("detected raw ADTS AAC; remux the audio into M4A to share it");
+        }
+        input.seek_buffered_rev(4);
+        let options = FormatOptions::default();
+        let mut reader = open_reader(input, &options)?;
         let track = reader
             .default_track()
             .ok_or_else(|| anyhow!("no audio track"))?;
         let p = &track.codec_params;
-        use symphonia::core::codecs::*;
-        let codec_ok = match format.as_str() {
-            "mp3" => p.codec == CODEC_TYPE_MP3,
-            "m4a" => p.codec == CODEC_TYPE_AAC,
-            "flac" => p.codec == CODEC_TYPE_FLAC,
-            _ => symphonia::default::get_codecs()
-                .get_codec(p.codec)
-                .is_some_and(|c| c.short_name.starts_with("pcm")),
-        };
-        ensure!(codec_ok, "audio codec does not match the selected format");
+        let format = local_format(marker, p.codec)?;
         let tb = p
             .time_base
             .ok_or_else(|| anyhow!("audio has no time base"))?;
@@ -319,18 +338,10 @@ impl Source {
         let mut seek_points = Vec::new();
         let mut last = 0;
         let mut frames = p.n_frames.unwrap_or(0);
-        if indexed {
-            use symphonia::core::io::ReadBytes;
+        if matches!(format, "mp3" | "flac") {
             let mut offset = reader.into_inner().pos();
-            reader = probe()?;
-            let mut stride = u64::from(
-                reader
-                    .default_track()
-                    .unwrap()
-                    .codec_params
-                    .sample_rate
-                    .unwrap_or(48000),
-            ) * 2;
+            reader = open_reader(stream(container_start, false), &options)?;
+            let mut stride = u64::from(sample_rate) * 2;
             frames = 0;
             loop {
                 ensure!(!canceled.load(Ordering::Relaxed), "import canceled");
@@ -438,7 +449,7 @@ impl Source {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .to_string(),
-            format,
+            format: format.to_owned(),
             duration_ms,
             length,
             root,

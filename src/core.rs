@@ -258,7 +258,9 @@ pub enum FrontendEvent {
         active: Option<String>,
         rooms: BTreeMap<String, usize>,
     },
-    Status(String),
+    Log(crate::diagnostics::Event),
+    #[cfg(test)]
+    TestListenAddress(String),
     PeerCount(usize),
     LocalPeerId(String),
     History(Vec<ChatRecord>),

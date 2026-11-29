@@ -6,7 +6,6 @@ import {
   ArrowUp,
   ChevronDown,
   Check,
-  Download,
   GripVertical,
   FileAudio,
   Hash,
@@ -15,7 +14,6 @@ import {
   Pause,
   Play,
   Radio,
-  Search,
   Settings,
   Send,
   Shuffle,
@@ -29,6 +27,7 @@ import {
 } from "lucide-react";
 import "./styles.css";
 import TopologyDialog from "./TopologyDialog.jsx";
+import StatusLog from "./StatusLog.jsx";
 import SettingsDialog from "./SettingsDialog.jsx";
 
 const tauri = window.__TAURI__;
@@ -59,7 +58,6 @@ const initialRoom = {
   rooms: {},
   messages: [],
   statuses: [],
-  logs: [],
   playback: null,
   playbackCache: null,
   playbackBuffer: null,
@@ -97,7 +95,6 @@ function App() {
   const [settingsSection, setSettingsSection] = useState(null);
   const [volume, setVolume] = useState(100);
   const [topologyOpen, setTopologyOpen] = useState(false);
-  const updateProgressBucket = useRef(-1);
   const isConnected = room.backendRunning && Boolean(room.localPeerId);
   const peerNames = useMemo(() => buildPeerNames(room.messages, room.localPeerId, config.name, room.peerNames),
     [room.messages, room.localPeerId, config.name, room.peerNames]);
@@ -110,33 +107,15 @@ function App() {
     return () => document.removeEventListener("contextmenu", preventContextMenu);
   }, []);
 
-  async function exportLogs(entries) {
-    try {
-      const path = await exportStatusLogs(entries);
-      if (!path) {
-        return null;
-      }
-      setRoom((current) => appendStatus(current, `exported log to ${path}`));
-      return path;
-    } catch (error) {
-      const message = formatError(error);
-      setRoom((current) => appendStatus(current, `log export failed: ${message}`));
-      throw error;
-    }
-  }
-
   function handleUpdaterEvent(event) {
     const name = event?.event;
-    const version = event?.version;
     if (name === "started") {
-      updateProgressBucket.current = -1;
       setUpdate((current) => ({
         ...current,
         status: "installing",
         progress: { downloaded: 0, contentLength: null },
         message: "",
       }));
-      setRoom((current) => appendStatus(current, `installing update ${version || ""}`.trim()));
       return;
     }
 
@@ -149,14 +128,7 @@ function App() {
         progress: { downloaded, contentLength },
         message: "",
       }));
-      if (contentLength) {
-        const percent = Math.floor((downloaded / contentLength) * 100);
-        const bucket = Math.min(75, Math.floor(percent / 25) * 25);
-        if (bucket > updateProgressBucket.current && bucket > 0) {
-          updateProgressBucket.current = bucket;
-          setRoom((current) => appendStatus(current, `update download ${bucket}%`));
-        }
-      }
+
       return;
     }
 
@@ -167,7 +139,6 @@ function App() {
         progress: current.progress,
         message: "download finished",
       }));
-      setRoom((current) => appendStatus(current, "update download finished"));
       return;
     }
 
@@ -177,7 +148,6 @@ function App() {
         status: "restarting",
         message: "restarting",
       }));
-      setRoom((current) => appendStatus(current, "update installed; restarting"));
       return;
     }
 
@@ -188,7 +158,6 @@ function App() {
         status: "failed",
         message,
       }));
-      setRoom((current) => appendStatus(current, message));
     }
   }
 
@@ -197,6 +166,10 @@ function App() {
     let cleanupEvent = () => {};
     let cleanupError = () => {};
     let cleanupUpdater = () => {};
+    let cleanupLog = () => {};
+    listen("desktop-log", ({payload}) => {
+      if (mounted && !payload.diagnostic) setRoom(current => appendStatus(current,payload.message));
+    }).then(unlisten => { if (mounted) cleanupLog=unlisten; else unlisten(); });
 
     listen("backend-event", ({ payload }) => {
       if (!mounted) return;
@@ -221,6 +194,7 @@ function App() {
 
     return () => {
       mounted = false;
+      cleanupLog();
       cleanupEvent();
       cleanupError();
       cleanupUpdater();
@@ -247,7 +221,6 @@ function App() {
             progress: null,
             message: "",
           });
-          setRoom((current) => appendStatus(current, `update ${info.version} available`));
         } else {
           setUpdate(initialUpdate);
         }
@@ -256,7 +229,6 @@ function App() {
         if (canceled) return;
         const message = `update check failed: ${formatError(error)}`;
         setUpdate({ ...initialUpdate, status: "failed", message });
-        setRoom((current) => appendStatus(current, message));
       });
     return () => {
       canceled = true;
@@ -267,7 +239,7 @@ function App() {
     if (!room.backendRunning) return;
     const kib = Number(localStorage.getItem("mediaUploadKiB")) || 1024;
     invoke("set_media_upload_limit", { kib })
-      .catch(error => setRoom(current => appendStatus(current, formatError(error))));
+      .catch(error => { void invoke("report_interface_issue", {issue:"command_failed", command:"set_media_upload_limit"}); setRoom(current => appendStatus(current, formatError(error))); });
   }, [room.backendRunning]);
 
   async function callCommand(command, args = {}, options = {}) {
@@ -281,6 +253,7 @@ function App() {
       await invoke(command, args);
       return true;
     } catch (error) {
+      void invoke("report_interface_issue", {issue:"command_failed", command});
       setRoom((current) => appendStatus(current, formatError(error)));
       return false;
     }
@@ -315,6 +288,7 @@ function App() {
       try {
         localStorage.setItem(connectionProfileKey, JSON.stringify(profile));
       } catch {
+        void invoke("report_interface_issue", {issue:"profile_unsaved"});
         setRoom((current) => appendStatus(current, "could not save connection settings on this device"));
       }
       setRoom((current) => ({
@@ -338,7 +312,6 @@ function App() {
     }
 
     installInFlight.current = true;
-    updateProgressBucket.current = -1;
     setUpdate((current) => ({
       ...current,
       status: "installing",
@@ -360,7 +333,6 @@ function App() {
         status: "failed",
         message,
       }));
-      setRoom((current) => appendStatus(current, message));
     }
   }
 
@@ -402,7 +374,7 @@ function App() {
         <SettingsDialog section={settingsSection} onSelect={setSettingsSection}
           onClose={() => setSettingsSection(null)} room={room} invoke={invoke} displayName={displayName}
           onLeave={async () => { if (await callCommand("leave_room")) setSettingsSection(null); }}>
-          <StatusLog statuses={room.statuses} logs={room.logs} onExportLog={exportLogs} />
+          <StatusLog invoke={invoke} listen={listen} />
         </SettingsDialog>
       )}
     </>
@@ -1365,120 +1337,6 @@ function VoteModal({ vote, onVote, onDismiss, displayName }) {
   );
 }
 
-function StatusLog({ statuses, logs, onExportLog }) {
-  const listRef = useRef(null);
-  const [query, setQuery] = useState("");
-  const [filter, setFilter] = useState("all");
-  const [exportState, setExportState] = useState({ busy: false, message: "" });
-  const entries = logs?.length ? logs : statuses.map((line, index) => createLogEntry(line, index));
-  const summary = summarizeLogs(entries);
-  const normalizedQuery = query.trim().toLowerCase();
-  const visibleEntries = entries.filter((entry) => {
-    const matchesQuery =
-      !normalizedQuery ||
-      entry.text.toLowerCase().includes(normalizedQuery) ||
-      entry.category.toLowerCase().includes(normalizedQuery) ||
-      entry.level.toLowerCase().includes(normalizedQuery);
-    const matchesFilter =
-      filter === "all" || entry.level === filter || entry.category === filter;
-    return matchesQuery && matchesFilter;
-  });
-
-  useEffect(() => {
-    const list = listRef.current;
-    if (list) {
-      list.scrollTop = list.scrollHeight;
-    }
-  }, [visibleEntries.length]);
-
-  async function exportLogs() {
-    if (!entries.length || exportState.busy) return;
-    setExportState({ busy: true, message: "" });
-    try {
-      const path = await onExportLog(entries);
-      setExportState({
-        busy: false,
-        message: path ? `saved to ${path}` : "export canceled",
-      });
-    } catch (error) {
-      setExportState({ busy: false, message: formatError(error) });
-    }
-  }
-
-  return (
-      <div className="settings-log">
-
-        <div className="log-toolbar">
-          <label className="log-search">
-            <Search size={15} aria-hidden="true" />
-            <input
-              value={query}
-              type="search"
-              placeholder="Search log"
-              aria-label="Search status log"
-              onChange={(event) => setQuery(event.target.value)}
-            />
-          </label>
-          <select
-            value={filter}
-            aria-label="Filter status log"
-            onChange={(event) => setFilter(event.target.value)}
-          >
-            <option value="all">All</option>
-            <option value="error">Errors</option>
-            <option value="warn">Warnings</option>
-            <option value="success">Success</option>
-            <option value="info">Info</option>
-            <option value="network">Network</option>
-            <option value="sync">Sync</option>
-            <option value="playback">Playback</option>
-            <option value="queue">Queue</option>
-            <option value="vote">Vote</option>
-            <option value="system">System</option>
-          </select>
-          <button
-            className="btn subtle log-export-button"
-            type="button"
-            onClick={exportLogs}
-            disabled={entries.length === 0 || exportState.busy}
-          >
-            <Download size={16} aria-hidden="true" />
-            {exportState.busy ? "Exporting" : "Export"}
-          </button>
-        </div>
-
-        {exportState.message && (
-          <p className="modal-meta log-export-status">{exportState.message}</p>
-        )}
-
-        <div className="log-summary" aria-label="Log summary">
-          <span className="log-chip error">{summary.error}</span>
-          <span className="log-chip warn">{summary.warn}</span>
-          <span className="log-chip success">{summary.success}</span>
-          <span className="log-chip info">{summary.info}</span>
-        </div>
-
-        <div className="log-list" role="log" aria-live="polite" ref={listRef}>
-          {visibleEntries.length === 0 ? (
-            <div className="empty-state">quiet</div>
-          ) : (
-            visibleEntries.map((entry) => (
-              <article className={`log-entry log-${entry.level}`} key={entry.id}>
-                <div className="log-entry-meta">
-                  <span>{formatLogTime(entry.at)}</span>
-                  <strong>{entry.level}</strong>
-                  <span>{entry.category}</span>
-                </div>
-                <p>{entry.text}</p>
-              </article>
-            ))
-          )}
-        </div>
-      </div>
-  );
-}
-
-
 function Field({ label, children }) {
   return (
     <label className="field">
@@ -1622,8 +1480,6 @@ function applyBackendEvent(current, event) {
       if (active === current.active) return {...current, rooms};
       return {...current, active, rooms, networkMetrics: null, audioImports:{}, mediaMetrics:null, messages: [], peerNames: [], playback: null, playbackCache: null, playbackBuffer: null, queue: null, vote: null, peerCount: 0, hadPeers: false, peerDropAlert: false};
     }
-    case "status":
-      return appendStatus(current, event.payload);
     case "peer_count": {
       const peerCount = Math.max(0, Number(event.payload) || 0);
       const previousPeerCount = Math.max(0, Number(current.peerCount) || 0);
@@ -1635,12 +1491,6 @@ function applyBackendEvent(current, event) {
         hadPeers: current.hadPeers || peerCount > 0,
         peerDropAlert: lostAllPeers ? true : peerCount > 0 ? false : current.peerDropAlert,
       };
-      if (lostAllPeers) {
-        return appendStatus(next, "all room peers disconnected");
-      }
-      if (lostSomePeers) {
-        return appendStatus(next, `room peer count dropped to ${peerCount}`);
-      }
       return next;
     }
     case "local_peer_id":
@@ -1672,15 +1522,7 @@ function applyBackendEvent(current, event) {
 }
 
 function appendStatus(room, status) {
-  const text = String(status ?? "");
-  const previousLogs = room.logs ?? room.statuses.map((line, index) => createLogEntry(line, index));
-  const entry = createLogEntry(text, previousLogs.length);
-
-  return {
-    ...room,
-    statuses: room.statuses.concat(text).slice(-80),
-    logs: previousLogs.concat(entry).slice(-300),
-  };
+  return { ...room, statuses: room.statuses.concat(String(status)).slice(-2) };
 }
 
 function setConfigValue(setConfig, key, value) {
@@ -1773,92 +1615,6 @@ function normalizeMicros(value) {
   return value;
 }
 
-function createLogEntry(status, index) {
-  const text = String(status ?? "");
-  const { level, category } = classifyLogLine(text);
-  return {
-    id: `${Date.now()}-${index}-${text.slice(0, 24)}`,
-    at: Date.now(),
-    text,
-    level,
-    category,
-  };
-}
-
-async function exportStatusLogs(entries) {
-  if (!entries.length) return "";
-  const filename = `light-ear-log-${formatFileTimestamp(new Date())}.jsonl`;
-  const body = entries
-    .map((entry) => JSON.stringify({
-      at: new Date(entry.at).toISOString(),
-      at_ms: entry.at,
-      level: entry.level,
-      category: entry.category,
-      text: entry.text,
-    }))
-    .join("\n");
-  const content = `${body}\n`;
-  return invoke("export_status_logs", { filename, content });
-}
-
-function formatFileTimestamp(date) {
-  const pad = (value) => String(value).padStart(2, "0");
-  return [
-    date.getFullYear(),
-    pad(date.getMonth() + 1),
-    pad(date.getDate()),
-    "-",
-    pad(date.getHours()),
-    pad(date.getMinutes()),
-    pad(date.getSeconds()),
-  ].join("");
-}
-
-function classifyLogLine(text) {
-  const line = text.toLowerCase();
-  const level = (() => {
-    if (/\b(failed|failure|error|unavailable|invalid|rejected)\b/.test(line)) return "error";
-    if (/\b(timeout|timed out|retry|suspended|ignored|no active|no peers|waiting|slow)\b/.test(line)) {
-      return "warn";
-    }
-    if (/\b(ready|connected|queued|removed|moved|accepted|succeeded|published|joined)\b/.test(line)) {
-      return "success";
-    }
-    return "info";
-  })();
-
-  const category = (() => {
-    if (/\b(vote|ballot)\b/.test(line)) return "vote";
-    if (/\b(queue|queued|enqueue|item)\b/.test(line)) return "queue";
-    if (/\b(playback|audio|seek|volume|bilibili|now:|preparing|downloading)\b/.test(line)) return "playback";
-    if (/\b(history|sync|snapshot|summary)\b/.test(line)) return "sync";
-    if (/\b(direct|relay|rendezvous|gossip|gossipsub|mdns|identify|peer|dial|connection|listen)\b/.test(line)) {
-      return "network";
-    }
-    return "system";
-  })();
-
-  return { level, category };
-}
-
-function summarizeLogs(entries) {
-  return entries.reduce(
-    (counts, entry) => ({
-      ...counts,
-      [entry.level]: (counts[entry.level] ?? 0) + 1,
-    }),
-    { error: 0, warn: 0, success: 0, info: 0 },
-  );
-}
-
-function formatLogTime(value) {
-  return new Date(value).toLocaleTimeString([], {
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
-}
-
 function buildPeerNames(messages, localPeerId, localName, claims = []) {
   const names = new Map();
   if (localPeerId && localName) {
@@ -1905,11 +1661,24 @@ function previewListen(event, handler) {
   });
 }
 
+const previewRecords = [];
+function previewLog(code, message, diagnostic = false) {
+  const record = { sequence: previewRecords.length + 1, launch_id: "preview", at: new Date().toISOString(),
+    category: code.split(".")[0], level: "info", code, message, diagnostic };
+  previewRecords.push(record);
+  emitPreview("desktop-log", record);
+}
+
 async function previewInvoke(command, args = {}) {
   await new Promise((resolve) => window.setTimeout(resolve, 140));
 
   switch (command) {
+    case "launch_logs":
+      if (!previewRecords.length) previewLog("system.started","Light-ear started.");
+      return [...previewRecords];
     case "start_backend":
+      previewLog("network.started","Peer discovery started.");
+      previewLog("network.listening","A network listener is ready.", true);
       emitPreview("backend-event", { type: "local_peer_id", payload: "12D3KooW-local-preview" });
       emitPreview("backend-event", { type: "topology", payload: previewTopology(null) });
       emitPreview("backend-event", { type: "peers", payload: previewPeers() });
@@ -1923,7 +1692,7 @@ async function previewInvoke(command, args = {}) {
       emitPreview("backend-event", { type: "topology", payload: previewTopology(args.topic) });
       emitPreview("backend-event", {type:"room_directory",payload:{active:args.topic,rooms:{[args.topic]:4}}});
       emitPreview("backend-event", { type: "peer_count", payload: 3 });
-      emitPreview("backend-event", { type: "status", payload: `joined topic ${args.topic}` });
+      previewLog("network.room_joined", `Joined room “${args.topic}”.`);
       emitPreview("backend-event", { type: "history", payload: previewMessages() });
       emitPreview("backend-event", { type: "playback", payload: previewPlayback() });
       emitPreview("backend-event", { type: "queue", payload: previewQueue() });
@@ -1942,11 +1711,10 @@ async function previewInvoke(command, args = {}) {
       });
       return;
     case "enqueue_bilibili":
-      emitPreview("backend-event", { type: "status", payload: `queued ${args.bvid || "BV1preview"} part ${args.part || 1}` });
+      previewLog("queue.added", "Added the selected song to the queue.");
       emitPreview("backend-event", { type: "queue", payload: previewQueue(args) });
       return;
     case "show_queue":
-      emitPreview("backend-event", { type: "status", payload: "queue: 1 active, 2 waiting" });
       emitPreview("backend-event", { type: "queue", payload: previewQueue() });
       return;
     case "move_queue_item":
@@ -1964,11 +1732,11 @@ async function previewInvoke(command, args = {}) {
           local_vote: true,
         },
       });
-      emitPreview("backend-event", { type: "status", payload: "move vote requested" });
+      previewLog("playback.control", "move vote requested");
       return;
     case "vote":
       emitPreview("backend-event", { type: "vote", payload: null });
-      emitPreview("backend-event", { type: "status", payload: `${args.approve ? "yes" : "no"} vote sent` });
+      previewLog("playback.control", `${args.approve ? "yes" : "no"} vote sent`);
       return;
     case "seek":
       emitPreview("backend-event", {
@@ -1978,7 +1746,7 @@ async function previewInvoke(command, args = {}) {
           position_ms: Math.max(0, Math.round(args.seconds || 0) * 1000),
         },
       });
-      emitPreview("backend-event", { type: "status", payload: `seek accepted ${args.seconds || 0}s` });
+      previewLog("playback.control", `seek accepted ${args.seconds || 0}s`);
       return;
     case "pause":
       emitPreview("backend-event", {
@@ -1988,7 +1756,7 @@ async function previewInvoke(command, args = {}) {
           playing: false,
         },
       });
-      emitPreview("backend-event", { type: "status", payload: "pause accepted" });
+      previewLog("playback.control", "pause accepted");
       return;
     case "resume":
       emitPreview("backend-event", {
@@ -1998,14 +1766,13 @@ async function previewInvoke(command, args = {}) {
           playing: true,
         },
       });
-      emitPreview("backend-event", { type: "status", payload: "resume accepted" });
+      previewLog("playback.control", "resume accepted");
       return;
     case "skip":
     case "remove_queue_item":
-      emitPreview("backend-event", { type: "status", payload: `${command} accepted` });
+      previewLog("playback.control", `${command} accepted`);
       return;
     case "set_volume":
-      emitPreview("backend-event", { type: "status", payload: `local volume set to ${args.percent}%` });
       return;
     case "list_output_devices":
       return [{ id: "preview-speakers", name: "Speakers", is_default: true },
