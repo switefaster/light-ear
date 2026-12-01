@@ -16,6 +16,7 @@ connections when direct addresses become usable so relay traffic stays bounded.
   queue sync, voting, playback state sync, relay-to-direct promotion.
 - `src/directory.rs`, `src/topology.rs`, `src/overlay.rs`, `src/observed_gossip.rs`: signed discovery, bridge detection, room forwarding trees and connection-level delivery observations.
 - `src/core.rs`: shared protocol and UI-facing data types plus small utilities.
+- `src/netease.rs`: NetEase Music song metadata and public MP3 resolution. Share the canonical song ID and public endpoint. Resolve expiring CDN URLs locally for playback and lookahead.
 - `src/bin/light-ear-relay.rs`: public relay/rendezvous node plus topology
   dashboard.
 - `src-tauri/src/main.rs`: Tauri command bridge into the Rust backend.
@@ -47,6 +48,7 @@ boundaries:
 - Updater manifest generation: `node --test .github/scripts/updater-manifest.test.cjs`
 - AAC enhancement/release parity check: `cargo check --features fdk-aac-decoder`
 - Optional live Bilibili playback check: `cargo test --lib live_bilibili_prepares_playable_audio_window -- --ignored --nocapture`. Set `LIGHT_EAR_TEST_BVID` to test another public video.
+- Optional live NetEase playback check: `cargo test --lib live_netease_prepares_playable_audio_window -- --ignored --nocapture`. Set `LIGHT_EAR_TEST_NETEASE_ID` to choose another public song.
 - To compare cold and prefetched preparation time and verify the decoded opening matches sample for sample, run `cargo test --lib --features fdk-aac-decoder live_bilibili_prefetched_opening_matches_cold_audio -- --ignored --nocapture`.
 
 For relay promotion policy or rendezvous behavior, include

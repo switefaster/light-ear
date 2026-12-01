@@ -144,6 +144,7 @@ impl Descriptor {
 }
 pub(crate) fn valid_track(t: &PlaybackTrack, room: &str, requester: Option<&str>) -> bool {
     match &t.local_audio {
+        None if t.source_kind == "netease" => crate::netease::valid_shared_track(t),
         None => t.source_kind != "local",
         Some(d) => {
             t.source_kind == "local"

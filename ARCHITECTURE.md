@@ -1,6 +1,6 @@
 # light-ear architecture
 
-`light-ear` is a P2P chat and shared listening app. It synchronizes chat, queue edits, votes, and playback. Listeners resolve Bilibili audio locally and exchange verified pieces of user-selected audio files.
+`light-ear` is a P2P chat and shared listening app. It synchronizes chat, queue edits, votes, and playback. Listeners resolve Bilibili and NetEase Music audio locally and exchange verified pieces of user-selected audio files.
 
 This document describes the current implementation boundaries. Runtime commands and examples live in `README.md`; repeatable real-world checks live in `docs/manual-smoke-test.md`.
 
@@ -17,6 +17,7 @@ flowchart LR
     Backend -->|rendezvous register/discover| Relay["Relay/rendezvous node"]
     Room -->|relay circuit when needed| Relay
     Backend -->|HTTP resolve/range fetch| Bili["Bilibili"]
+    Backend -->|Song lookup and MP3 ranges| Netease["NetEase Music"]
     Backend -->|streaming local audio| Player["AudioPlayer"]
 ```
 
@@ -57,6 +58,8 @@ The desktop path is the primary product path. The legacy terminal UI has been re
 - `src/connection_state.rs`
   - Internal connection strategy layer for routes, direct addresses, gossipsub warmup, chat subscription readiness, direct promotion backoff, and relay handoff.
   - This module returns effects; `backend.rs` performs the libp2p calls.
+- `src/netease.rs`
+  - Resolves public song metadata at enqueue. Queue entries carry a stable `netease:<song ID>` identity and public media endpoint. Foreground playback and queue lookahead obtain the expiring CDN URL locally and use the existing HTTP Range downloader and MP3 decoder.
 - `src/bilibili.rs`
   - Bilibili resolve and signing helpers.
   - Prefer deterministic helper tests for URL/signature/media selection changes.
@@ -341,6 +344,7 @@ The frontend talks to Rust through stable Tauri commands:
 - `start_backend`
 - `send_chat`
 - `enqueue_bilibili`
+- `enqueue_netease`
 - `show_queue`
 - `pause`
 - `resume`

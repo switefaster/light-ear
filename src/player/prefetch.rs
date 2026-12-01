@@ -97,6 +97,7 @@ impl QueuePrefetch {
         }
         let Some(track) = upcoming().find(|t| {
             (t.local_audio.is_some()
+                || crate::netease::track_song_id(t).is_some()
                 || (t.source_kind == "bilibili" && !t.bvid.is_empty() && t.part > 0))
                 && !self.entries.iter().any(|entry| same_media(t, &entry.track))
         }) else {

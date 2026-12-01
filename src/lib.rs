@@ -9,6 +9,7 @@ pub mod diagnostics;
 pub mod local_audio;
 mod media_cache;
 mod music_state;
+mod netease;
 mod playback_health;
 pub mod player;
 

@@ -454,6 +454,9 @@ pub enum NetworkCommand {
         part: usize,
         position: Option<usize>,
     },
+    EnqueueNetease {
+        song: String,
+    },
     EnqueueLocal {
         path: std::path::PathBuf,
         room: String,

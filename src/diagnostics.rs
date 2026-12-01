@@ -81,6 +81,14 @@ impl Event {
         let raw = error.to_string().to_lowercase();
         let cause = [
             (
+                "enter a netease song id",
+                "Enter a NetEase song ID or song link",
+            ),
+            (
+                "unavailable for public playback",
+                "This NetEase song is unavailable for public playback",
+            ),
+            (
                 "waiting for an audio source",
                 "No peer supplied the required audio",
             ),

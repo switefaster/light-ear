@@ -20,7 +20,6 @@ pub(crate) const LOW_WATERMARK_MS: u64 = 5_000;
 pub(crate) const HIGH_WATERMARK_MS: u64 = 15_000;
 pub(crate) const MAX_CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub(crate) const STREAM_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
-const BILIBILI_MEDIA_ACCEPT: &str = "*/*";
 
 pub(crate) fn covers_track_end(
     buffered_until_ms: u64,
@@ -534,10 +533,7 @@ pub(crate) async fn fetch_full_media_bytes(
     expected: u64,
 ) -> std::result::Result<Vec<u8>, MediaRangeError> {
     let range = "full media".to_string();
-    let response = client
-        .get(&track.audio_url)
-        .header(ACCEPT, BILIBILI_MEDIA_ACCEPT)
-        .header("referer", track.referer.as_str())
+    let response = media_request(client, track)
         .send()
         .await
         .map_err(|source| MediaRangeError::Request {
@@ -559,11 +555,19 @@ fn media_range_request<'a>(
     track: &'a PlaybackTrack,
     range: &'a str,
 ) -> reqwest::RequestBuilder {
-    client
+    media_request(client, track).header(RANGE, range)
+}
+
+fn media_request(client: &reqwest::Client, track: &PlaybackTrack) -> reqwest::RequestBuilder {
+    let request = client
         .get(&track.audio_url)
-        .header(ACCEPT, BILIBILI_MEDIA_ACCEPT)
-        .header(RANGE, range)
-        .header("referer", track.referer.as_str())
+        .header(ACCEPT, "*/*")
+        .header("referer", track.referer.as_str());
+    if track.source_kind == "netease" {
+        request.header("origin", crate::netease::ORIGIN)
+    } else {
+        request
+    }
 }
 
 pub(crate) fn evict_cache(root: &Path, max_bytes: u64) -> Result<u64> {

@@ -963,6 +963,9 @@ function SeekBar({ playback, progress, cacheRange, onSeekRequest }) {
 
 function QueueDrawer({ open, room, items, localPeerId, callCommand, onClose, onRequestMove, displayName }) {
   const [queueForm, setQueueForm] = useState({ bvid: "", part: "" });
+  const [source, setSource] = useState("bilibili");
+  const [neteaseSong, setNeteaseSong] = useState("");
+  const isNetease = source === "netease";
   const clipboardBvidRef = useRef("");
   const drawerRef = useRef(null);
 
@@ -997,6 +1000,11 @@ function QueueDrawer({ open, room, items, localPeerId, callCommand, onClose, onR
 
   async function enqueue(event) {
     event.preventDefault();
+    if (isNetease) {
+      const song = neteaseSong.trim();
+      if (song && await callCommand("enqueue_netease", { song })) setNeteaseSong("");
+      return;
+    }
     const bvid = queueForm.bvid.trim();
     if (!bvid) return;
     const queued = await callCommand("enqueue_bilibili", {
@@ -1021,7 +1029,7 @@ function QueueDrawer({ open, room, items, localPeerId, callCommand, onClose, onR
         onKeyDown={event => {
           if (event.key === "Escape") { event.preventDefault(); onClose(); }
           if (event.key !== "Tab") return;
-          const controls = event.currentTarget.querySelectorAll("button:not(:disabled), input:not(:disabled)");
+          const controls = event.currentTarget.querySelectorAll("button:not(:disabled), input:not(:disabled), select:not(:disabled)");
           const first = controls[0], last = controls[controls.length - 1];
           if (event.shiftKey && event.target === first) { event.preventDefault(); last.focus(); }
           if (!event.shiftKey && event.target === last) { event.preventDefault(); first.focus(); }
@@ -1036,32 +1044,38 @@ function QueueDrawer({ open, room, items, localPeerId, callCommand, onClose, onR
 
         <form className="queue-add-form" onSubmit={enqueue}>
           <div className="queue-source-row">
-            <label className="overline" htmlFor="queue-bvid">Bilibili</label>
+            <select aria-label="Music source" value={source} onChange={event => setSource(event.target.value)}>
+              <option value="bilibili">Bilibili</option>
+              <option value="netease">NetEase Music</option>
+            </select>
             <button className="local-audio-button" type="button" onClick={() => callCommand("enqueue_local_audio", { room: room.active, id: crypto.randomUUID() })}>
               <FileAudio size={15} aria-hidden="true" /> Add local audio
             </button>
           </div>
-          <div className="queue-add-row">
+          <div className={`queue-add-row${isNetease ? " netease" : ""}`}>
             <input
-              id="queue-bvid"
-              value={queueForm.bvid}
+              value={isNetease ? neteaseSong : queueForm.bvid}
               autoComplete="off"
-              placeholder="BV ID"
-              aria-label="Bilibili BV id"
+              placeholder={isNetease ? "Song ID or link" : "BV ID"}
+              aria-label={isNetease ? "NetEase song ID or link" : "Bilibili BV id"}
               onChange={(event) => {
-                clipboardBvidRef.current = "";
-                setQueueValue(setQueueForm, "bvid", event.target.value);
+                if (isNetease) {
+                  setNeteaseSong(event.target.value);
+                } else {
+                  clipboardBvidRef.current = "";
+                  setQueueValue(setQueueForm, "bvid", event.target.value);
+                }
               }}
             />
-            <input
+            {!isNetease && <input
               value={queueForm.part}
               type="number"
               min="1"
               placeholder="Part"
               aria-label="Part"
               onChange={(event) => setQueueValue(setQueueForm, "part", event.target.value)}
-            />
-            <button className="btn primary" type="submit" disabled={!queueForm.bvid.trim()}>
+            />}
+            <button className="btn primary" type="submit" disabled={!(isNetease ? neteaseSong : queueForm.bvid).trim()}>
               <Plus size={15} aria-hidden="true" />
               Add
             </button>
@@ -1091,6 +1105,7 @@ function QueueDrawer({ open, room, items, localPeerId, callCommand, onClose, onR
 
 function trackSourceLabel(track) {
   if (track.local_audio) return `Local ${track.local_audio.info.format.toUpperCase()}`;
+  if (track.source_kind === "netease") return `NetEase Music · ${track.track_id.slice("netease:".length)}`;
   return `${track.bvid} P${track.part || 1}`;
 }
 
@@ -1710,6 +1725,7 @@ async function previewInvoke(command, args = {}) {
         }),
       });
       return;
+    case "enqueue_netease":
     case "enqueue_bilibili":
       previewLog("queue.added", "Added the selected song to the queue.");
       emitPreview("backend-event", { type: "queue", payload: previewQueue(args) });
@@ -1894,6 +1910,11 @@ function previewPeers() {
 function previewQueue(extra = {}) {
   const now = Date.now() * 1000;
   const extraBvid = extra.bvid || "BV1preview";
+  const added = previewQueueItem("preview-q-3", extra.bvid ? `Queued ${extraBvid}` : "Late train ambient", extraBvid, extra.part || 1, 188_000, "12D3KooW-local-preview", now);
+  if (extra.song) {
+    const songId = extra.song.match(/(?:^|[?&]id=|\/song\/)(\d+)/)?.[1] || "420664";
+    Object.assign(added.track, { title: `Queued NetEase song ${songId}`, source_kind: "netease", track_id: `netease:${songId}`, bvid: "", part: 0 });
+  }
   return {
     version: 4,
     updated_at_micros: now,
@@ -1901,7 +1922,7 @@ function previewQueue(extra = {}) {
     items: [
       previewQueueItem("preview-q-1", "Night market sync test", "BV1A4411N7", 1, 214_000, "12D3KooW-alice", now - 420_000_000),
       previewQueueItem("preview-q-2", "Live house encore", "BV1xK4y1C7", 2, 268_000, "12D3KooW-bob", now - 260_000_000),
-      previewQueueItem("preview-q-3", extra.bvid ? `Queued ${extraBvid}` : "Late train ambient", extraBvid, extra.part || 1, 188_000, "12D3KooW-local-preview", now),
+      added,
     ],
   };
 }

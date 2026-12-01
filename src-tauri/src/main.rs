@@ -303,6 +303,11 @@ async fn enqueue_bilibili(
 }
 
 #[tauri::command]
+async fn enqueue_netease(state: State<'_, BackendState>, song: String) -> Result<(), String> {
+    send_command(&state, NetworkCommand::EnqueueNetease { song }).await
+}
+
+#[tauri::command]
 async fn read_clipboard_text(app: AppHandle) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || app.clipboard().read_text())
         .await
@@ -479,6 +484,7 @@ fn report_interface_issue(app: AppHandle, issue: InterfaceIssue, command: Option
             ),
             Some(
                 "enqueue_bilibili"
+                | "enqueue_netease"
                 | "enqueue_local_audio"
                 | "remove_queue_item"
                 | "move_queue_item",
@@ -848,6 +854,7 @@ fn main() {
             cancel_audio_import,
             set_media_upload_limit,
             enqueue_bilibili,
+            enqueue_netease,
             read_clipboard_text,
             show_queue,
             pause,

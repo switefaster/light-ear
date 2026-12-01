@@ -1128,9 +1128,11 @@ h2 {
 
 .queue-add-form { padding: 10px 20px 15px; border-bottom: 1px solid var(--line); background: #f6f2e7; }
 .queue-source-row { margin-bottom: 7px; }
+.queue-source-row select { padding: 4px 6px; color: var(--ink); background: #fffdf6; border: 1px solid var(--line); border-radius: 4px; font: inherit; }
 .local-audio-button { display: inline-flex; align-items: center; gap: 5px; padding: 5px 0 5px 6px; background: transparent; color: var(--green-dark); cursor: pointer; font-size: 13px; font-weight: 650; }
 .local-audio-button:hover { text-decoration: underline; text-underline-offset: 3px; }
 .queue-add-row { display: grid; grid-template-columns: minmax(0, 1fr) 64px auto; gap: 6px; }
+.queue-add-row.netease { grid-template-columns: minmax(0, 1fr) auto; }
 .queue-add-row input { padding: 7px 9px; font: 13px var(--mono); }
 .queue-add-row .btn.primary { min-height: 35px; padding: 0 12px; background: var(--green-dark); box-shadow: none; }
 .audio-imports { display: grid; gap: 5px; max-height: 16vh; overflow: auto; margin-top: 8px; }

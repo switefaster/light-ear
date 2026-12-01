@@ -2690,7 +2690,13 @@ async fn download_streaming_bytes(
         total
     };
 
-    let metadata_ranges = media_cache::metadata_ranges(&track, total);
+    // An MP3 opens at its first frames. Keep the opening for seeks and let the
+    // demuxer request anything else it needs through the normal range cache.
+    let metadata_ranges = if track.source_kind == "netease" {
+        vec![stream_fetch_range(0, total)?]
+    } else {
+        media_cache::metadata_ranges(&track, total)
+    };
     if opening_total.is_none() && should_full_fetch_missing_metadata(&metadata_ranges, total) {
         let bytes = fetch_full_media_with_retry(
             &client,
@@ -3177,7 +3183,13 @@ fn decode_streaming_audio_inner(
         return room_audio::receive(&source, &mut progress, &decoder_token, &playback_position);
     }
     let mut hint = Hint::new();
-    hint.with_extension(track.local_audio.as_ref().map_or("m4a", |d| &d.info.format));
+    if let Some(d) = &track.local_audio {
+        hint.with_extension(&d.info.format);
+    } else if track.source_kind == "netease" {
+        hint.with_extension("mp3");
+    } else {
+        hint.with_extension("m4a");
+    }
 
     let format_opts = FormatOptions::default();
     let metadata_opts = MetadataOptions::default();
@@ -3634,15 +3646,15 @@ pub(crate) mod tests {
     #[ignore = "reads a public Bilibili audio stream"]
     async fn live_bilibili_prepares_playable_audio_window() -> Result<()> {
         let (client, track) = live_bilibili_track().await?;
-        live_bilibili_window(client, track, false).await.map(|_| ())
+        live_playback_window(client, track, false).await.map(|_| ())
     }
 
     #[tokio::test]
     #[ignore = "reads a public Bilibili audio stream"]
     async fn live_bilibili_prefetched_opening_matches_cold_audio() -> Result<()> {
         let (client, track) = live_bilibili_track().await?;
-        let cold = live_bilibili_window(client.clone(), track.clone(), false).await?;
-        let warm = live_bilibili_window(client, track, true).await?;
+        let cold = live_playback_window(client.clone(), track.clone(), false).await?;
+        let warm = live_playback_window(client, track, true).await?;
         assert!(!cold.is_empty() && cold == warm, "opening PCM differs");
         Ok(())
     }
@@ -3654,12 +3666,26 @@ pub(crate) mod tests {
         Ok((client, track))
     }
 
-    async fn live_bilibili_window(
+    #[tokio::test]
+    #[ignore = "reads a public NetEase Music stream"]
+    async fn live_netease_prepares_playable_audio_window() -> Result<()> {
+        let lookup = crate::netease::client()?;
+        let id = std::env::var("LIGHT_EAR_TEST_NETEASE_ID").unwrap_or_else(|_| "420664".into());
+        let track = crate::netease::resolve_track(&lookup, &id).await?;
+        let playable = crate::netease::playable_track(&lookup, &track).await?;
+        let http = crate::bilibili::client()?;
+        let cold = live_playback_window(http.clone(), playable.clone(), false).await?;
+        let warm = live_playback_window(http, playable, true).await?;
+        assert!(!cold.is_empty() && cold == warm, "opening PCM differs");
+        Ok(())
+    }
+
+    async fn live_playback_window(
         client: reqwest::Client,
         track: PlaybackTrack,
         prefetched: bool,
     ) -> Result<Vec<f32>> {
-        let bvid = track.bvid.clone();
+        let track_id = track.track_id.clone();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let bytes = SharedBytes::new();
         let track = if prefetched {
@@ -3721,7 +3747,7 @@ pub(crate) mod tests {
         decode.await?;
         let ready = result?;
         eprintln!(
-            "{bvid}: {duration} ms track, progressive {progressive}, prefetched {prefetched}, {ready} ms ready in {:?}",
+            "{track_id}: {duration} ms track, progressive {progressive}, prefetched {prefetched}, {ready} ms ready in {:?}",
             elapsed
         );
         assert!(ready >= media_cache::READY_WINDOW_MS.min(duration));

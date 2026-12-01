@@ -56,6 +56,7 @@ use crate::{
         majority_threshold, normalize_remote_playback_state, playback_position_ms,
         playback_should_be_audible, queue_item_at, should_apply_playback_state,
     },
+    netease,
     playback_health::{PlaybackHealth, PlaybackHealthDecision},
     player,
 };
@@ -144,8 +145,9 @@ enum FinishedPlaybackRole {
     Follower,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct LocalMediaResolver {
+    netease_http: reqwest::Client,
     #[cfg(test)]
     test_view_url: Option<String>,
     pieces: Option<crate::local_audio::Client>,
@@ -155,6 +157,18 @@ struct LocalMediaResolver {
 }
 
 impl LocalMediaResolver {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            netease_http: netease::client()?,
+            #[cfg(test)]
+            test_view_url: None,
+            pieces: None,
+            room_identity: None,
+            last_block: Default::default(),
+            bilibili_tracks: Default::default(),
+        })
+    }
+
     fn remember(&self, track: &PlaybackTrack) {
         if let Some(key) = local_media_key(track) {
             self.bilibili_tracks
@@ -206,6 +220,9 @@ impl LocalMediaResolver {
         client: &reqwest::Client,
         track: &PlaybackTrack,
     ) -> Result<PlaybackTrack> {
+        if track.source_kind == "netease" {
+            return netease::playable_track(&self.netease_http, track).await;
+        }
         let Some(key) = local_media_key(track) else {
             return Ok(track.clone());
         };
@@ -413,7 +430,7 @@ async fn run_network_with_output(
         .map_err(|err| anyhow!("invalid rendezvous namespace '{}': {err}", config.topic))?;
     let mut music = MusicState::new();
     let http_client = bilibili::client()?;
-    let mut local_media = LocalMediaResolver::default();
+    let mut local_media = LocalMediaResolver::new()?;
     type PendingImport = (
         Option<String>,
         Result<(PlaybackTrack, Option<crate::local_audio::Source>)>,
@@ -870,8 +887,10 @@ async fn run_network_with_output(
                     local_media = LocalMediaResolver {
                         pieces: Some(swarm.media.client.clone()),
                         room_identity: next.clone().map(|room| (room, swarm.signer())),
-                        last_block: local_media.last_block.clone(),
-                        ..Default::default()
+                        bilibili_tracks: Default::default(),
+                        #[cfg(test)]
+                        test_view_url: None,
+                        ..local_media
                     };
                     pending_tracks.clear();
                     failed_audio_sessions.clear();
@@ -1090,6 +1109,14 @@ async fn run_network_with_output(
                             Some(track) => Ok(track),
                             None => resolver.resolve(&client, &bvid, part, None).await,
                         };
+                        (None, track.map(|t| (t, None)))
+                    }.boxed());
+                }
+                Some(NetworkCommand::EnqueueNetease { song }) => {
+                    let client = local_media.netease_http.clone();
+                    send_status(&ui, Event::detail("media.resolving", "Looking up audio on NetEase Music.")).await;
+                    pending_tracks.push_back(async move {
+                        let track = netease::resolve_track(&client, &song).await;
                         (None, track.map(|t| (t, None)))
                     }.boxed());
                 }
@@ -8271,7 +8298,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolution_cooldown_reuses_only_the_matching_cached_part() {
-        let resolver = LocalMediaResolver::default();
+        let resolver = LocalMediaResolver::new().unwrap();
         *resolver.last_block.lock().await = Some(Instant::now());
         let mut cached = track("bilibili:BV1Aa411N7ab:1:123", 60_000);
         cached.bvid = "BV1Aa411N7ab".into();

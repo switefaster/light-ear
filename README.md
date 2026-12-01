@@ -102,6 +102,7 @@ Music commands:
 
 ```text
 Append Bilibili BV + part       Add audio to the queue
+Append NetEase song ID or link  Add a public NetEase Music song to the queue
 Move queue item                 Opens a move vote
 Remove queue item               Direct for own item, otherwise opens a vote
 Play/Pause/Skip/Seek            Uses the current room voting rules
@@ -111,6 +112,8 @@ Vote Yes/No                     Respond to the active vote
 `PART` is 1-based and defaults to `1`.
 
 The desktop queue form only appends. Reordering is handled by move votes.
+
+In **Queue**, select **NetEase Music**, paste a song ID such as `420664` or a NetEase song link, and choose **Add**. The queue shows the title and artists. Each listener streams the public MP3 from NetEase. Playback availability depends on the listener’s region and the song’s licensing.
 
 ## Names
 
