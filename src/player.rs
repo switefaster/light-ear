@@ -182,6 +182,7 @@ struct StreamingPcmState {
 }
 
 struct StreamingSession {
+    opening: Option<room_audio::Opening>,
     decoder_operation: Option<String>,
     session_id: String,
     track_id: String,
@@ -612,7 +613,22 @@ impl AudioPlayer {
         pcm.set_base_position(position_ms);
         let decoder = DecodeToken::new();
         let position = Arc::new(AtomicU64::new(self.position_ms));
+        let (event_tx, opening) = match fallback.as_ref() {
+            Some(request) => {
+                let (tx, events) = mpsc::unbounded_channel();
+                (
+                    tx,
+                    Some(room_audio::Opening {
+                        events,
+                        request: request.clone(),
+                    }),
+                )
+            }
+            None => (self.event_tx.clone(), None),
+        };
+        let decode_tx = event_tx.clone();
         let session = StreamingSession {
+            opening,
             decoder_operation: operation_id.clone(),
             session_id: session_id.clone(),
             track_id: track.track_id.clone(),
@@ -625,7 +641,6 @@ impl AudioPlayer {
         };
         self.streaming = Some(session);
 
-        let event_tx = self.event_tx.clone();
         let download_client = client.clone();
         let download_track = track.clone();
         // Local resolution can select DASH even when the requester received progressive video.
@@ -704,7 +719,6 @@ impl AudioPlayer {
             }
         });
 
-        let decode_tx = self.event_tx.clone();
         let decode_bytes = bytes;
         let decode_pcm = pcm;
         let decode_token = decoder;
@@ -740,6 +754,7 @@ impl AudioPlayer {
         while let Ok(event) = self.event_rx.try_recv() {
             events.push(event);
         }
+        self.drain_room_opening(&mut events);
         events
     }
 
@@ -3635,6 +3650,7 @@ pub(crate) mod tests {
             bytes.clone(),
         ));
         let mut session = StreamingSession {
+            opening: None,
             decoder_operation: None,
             session_id: "session".into(),
             track_id: track.track_id.clone(),

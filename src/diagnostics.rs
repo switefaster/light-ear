@@ -76,10 +76,19 @@ impl Event {
         .field("position", position)
         .reference("item", item_id)
     }
-    pub fn cause(mut self, error: impl std::fmt::Display) -> Self {
-        // Keep a controlled vocabulary even when the underlying library includes a signed URL.
-        let raw = error.to_string().to_lowercase();
-        let cause = [
+    // Only labels from this list may be sent on the wire or shown to
+    // listeners. A remote peer's error string is untrusted even on a cancel.
+    pub(crate) fn cause_label(error: &str) -> Option<&'static str> {
+        let raw = error.to_lowercase();
+        [
+            (
+                "already failed for this session",
+                "Audio previously failed on this device",
+            ),
+            (
+                "track is not available locally",
+                "The track is missing from the local queue",
+            ),
             (
                 "enter a netease song id",
                 "Enter a NetEase song ID or song link",
@@ -135,11 +144,15 @@ impl Event {
             ("network", "Network unavailable"),
         ]
         .iter()
-        .find(|(pattern, _)| raw.contains(pattern))
-        .map(|(_, label)| *label);
-        if let Some(cause) = cause {
+        .find(|(pattern, label)| error == *label || raw.contains(pattern))
+        .map(|(_, label)| *label)
+    }
+    pub fn cause(mut self, error: impl std::fmt::Display) -> Self {
+        let error = error.to_string();
+        if let Some(cause) = Self::cause_label(&error) {
             self.details.insert("cause".into(), cause.into());
         }
+        let raw = error.to_lowercase();
         if let Some(host) = ["wasapi", "alsa", "coreaudio", "jack", "pulseaudio"]
             .into_iter()
             .find(|h| raw.contains(&format!("host={h}")))

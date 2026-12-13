@@ -72,6 +72,7 @@ const MUSIC_STATE_INTERVAL: Duration = Duration::from_secs(1);
 const MUSIC_DRIFT_SEEK_THRESHOLD_MS: u64 = 700;
 const MUSIC_START_DELAY: Duration = Duration::from_millis(1500);
 const BUFFER_OPERATION_TIMEOUT: Duration = Duration::from_secs(90);
+const BUFFER_COMMIT_GRACE: Duration = Duration::from_secs(10);
 const BUFFER_PREPARE_REPUBLISH_INTERVAL: Duration = Duration::from_secs(2);
 const BUFFER_READY_WINDOW_MS: u64 = media_cache::READY_WINDOW_MS;
 const AUDIO_OUTPUT_RETRY_INTERVAL: Duration = Duration::from_secs(5);
@@ -674,14 +675,10 @@ async fn run_network_with_output(
             }
             _ = overlay_tick.tick() => {
                 swarm.tick(&ui).await;
-                local_media.has_room_peers = swarm.member_count() > 1;
-                if let Some(old) = buffer_coordinator.active().cloned().filter(|op| {
-                    op.state
-                        .track
-                        .as_ref()
-                        .is_some_and(|t| t.local_audio.is_some())
-                        && swarm.elected_after_loss(&op.state.leader_peer_id)
-                }) && let Some(mut item) = queue_item_from_playback_state(&old.state)
+                local_media.has_room_peers = swarm.listeners_in_room().len() > 1;
+                if let Some(old) = buffer_coordinator.active().filter(|op| {
+                    should_take_over_preparation(&swarm, op)
+                }).cloned() && let Some(mut item) = queue_item_from_playback_state(&old.state)
                 {
                     send_status(
                         &ui,
@@ -714,15 +711,22 @@ async fn run_network_with_output(
                     .await?;
                 }
                 if let Some(mut state) = music.playback_state().cloned().filter(|s| {
-                    s.track.as_ref().is_some_and(|t| t.local_audio.is_some())
-                        && swarm.elected_after_loss(&s.leader_peer_id)
+                    s.track.is_some() && swarm.elected_after_loss(&s.leader_peer_id)
                 }) && !buffer_coordinator.is_active()
                 {
+                    if failed_audio_sessions.contains(&state.session_id) {
+                        handle_local_leader_audio_failure(
+                            &mut music, &mut audio_player, &mut failed_audio_sessions,
+                            &mut swarm, &topic, &PublishTargets { rendezvous_nodes: &rendezvous_nodes },
+                            local_peer_id, &state, "audio failed before coordinator change", &ui,
+                        ).await?;
+                        continue;
+                    }
                     send_status(
                         &ui,
                         Event::info(
                             "playback.leader_changed",
-                            "The previous coordinator left. This peer is continuing the local track at the current position.")
+                            "The previous coordinator left. This peer is continuing the track at the current position.")
                             .reference("session",&state.session_id),
                     ).await;
                     state.leader_peer_id = local_peer_id.to_string();
@@ -4034,7 +4038,7 @@ async fn apply_wire_message(
                 };
                 if queue_item_id.as_ref().is_some_and(|id| id != &item.item_id)
                     || item.track.track_id != track_id
-                    || queue_start_leader(item, &swarm.members()) != Some(&leader_peer_id)
+                    || queue_start_leader(item, &swarm.listeners_in_room()) != Some(&leader_peer_id)
                 {
                     return true;
                 }
@@ -4123,7 +4127,7 @@ async fn apply_wire_message(
                 state.clone(),
                 kind,
                 expected,
-                BUFFER_OPERATION_TIMEOUT + Duration::from_secs(10),
+                BUFFER_OPERATION_TIMEOUT + BUFFER_COMMIT_GRACE,
                 Instant::now(),
             );
             if let Some(op) = ctx.buffer_coordinator.active() {
@@ -4159,6 +4163,8 @@ async fn apply_wire_message(
             )
             .await;
             if let Some(player) = ctx.audio_player.as_mut() {
+                // A prepare can precede the next periodic membership refresh.
+                ctx.local_media.has_room_peers = swarm.listeners_in_room().len() > 1;
                 let prepare_result = ctx.local_media.prepare_stream(
                     player,
                     ctx.http_client,
@@ -4240,6 +4246,10 @@ async fn apply_wire_message(
             error,
             ..
         } => {
+            let error = error
+                .as_deref()
+                .and_then(Event::cause_label)
+                .map(str::to_owned);
             let peer_status = BufferPeerStatus {
                 status: status.clone(),
                 buffered_until_ms,
@@ -6084,9 +6094,10 @@ fn preparation_failure_event(code: &'static str, state: &PlaybackState, reason: 
     } else {
         format!("Skipped “{title}” because audio preparation failed.")
     };
+    let cause = reason.split_once(" | ").map_or(reason, |(_, label)| label);
     Event::error(code, message)
         .reference("session", &state.session_id)
-        .cause(reason)
+        .cause(cause)
 }
 
 async fn handle_buffer_prepare_failure(
@@ -6131,7 +6142,9 @@ async fn handle_buffer_prepare_failure(
     {
         reason.clone()
     } else {
-        "audio preparation failed".to_string()
+        Event::cause_label(&reason)
+            .unwrap_or("audio preparation failed")
+            .to_string()
     };
     if is_leader {
         if let Some(operation) = buffer.clear() {
@@ -6256,15 +6269,9 @@ async fn resolve_buffer_operation(
         return Ok(());
     };
     if operation.state.leader_peer_id != local_peer_id.to_string() {
-        let transitioning = operation
-            .state
-            .track
-            .as_ref()
-            .is_some_and(|t| t.local_audio.is_some());
-        if (now >= operation.deadline
-            && !(transitioning && swarm.elected_after_loss(&operation.state.leader_peer_id)))
-            || (!transitioning && !swarm.members().contains(&operation.state.leader_peer_id))
-        {
+        // The overlay elects a successor on its next tick. Do not discard
+        // the pending item just because a signed departure arrived first.
+        if now >= operation.deadline && !should_take_over_preparation(swarm, operation) {
             let id = operation.operation_id.clone();
             buffer.clear();
             if let Some(player) = audio_player.as_mut() {
@@ -6444,7 +6451,7 @@ async fn resolve_buffer_operation(
             .await;
         }
         BufferQuorum::Impossible { .. } | BufferQuorum::TimedOut { .. } => {
-            let reason = match quorum {
+            let mut reason = match quorum {
                 BufferQuorum::Impossible {
                     ready,
                     failed,
@@ -6458,6 +6465,15 @@ async fn resolve_buffer_operation(
                 ),
                 _ => unreachable!(),
             };
+            let failure = operation
+                .statuses
+                .values()
+                .filter(|s| s.status == PlaybackBufferStatusKind::Failed)
+                .filter_map(|s| s.error.as_deref().and_then(Event::cause_label))
+                .min();
+            if let Some(label) = failure {
+                reason.push_str(&format!(" | {label}"));
+            }
             let cause = match quorum {
                 BufferQuorum::TimedOut { .. } => "The preparation deadline expired",
                 _ => "Too many listeners failed to prepare audio",
@@ -6470,6 +6486,8 @@ async fn resolve_buffer_operation(
                     format!("{cause} for {} at {}. {} of {} listeners ready, {} required. Advancing the queue.", buffer_action(&operation.kind).to_lowercase(),display_position(operation.state.position_ms), view.ready,view.eligible_peers,view.threshold))
                     .reference("operation",&operation.operation_id)
                     .field("ready",view.ready)
+                    .field("failed",view.failed)
+                    .field("cause",failure)
                     .field("required",view.threshold)
                     .recovers("playback.waiting"),
             ).await;
@@ -6694,6 +6712,17 @@ fn queue_start_leader<'a>(
     members.get(&item.requested_by).or_else(|| members.first())
 }
 
+fn should_take_over_preparation(swarm: &Network, op: &BufferOperation) -> bool {
+    if op.kind == PlaybackBufferOperationKind::Start
+        && let Some(requester) = &op.state.track_requested_by
+        && !swarm.lost_member(requester)
+    {
+        return requester == &swarm.local_peer_id().to_string()
+            && swarm.lost_member(&op.state.leader_peer_id);
+    }
+    swarm.elected_after_loss(&op.state.leader_peer_id)
+}
+
 async fn start_next_if_idle(
     music: &mut MusicState,
     audio_player: &mut Option<player::AudioPlayer>,
@@ -6717,7 +6746,7 @@ async fn start_next_if_idle(
     let Some(item) = music.queue.front().cloned() else {
         return Ok(());
     };
-    if queue_start_leader(&item, &swarm.members()) != Some(&local_peer_id.to_string()) {
+    if queue_start_leader(&item, &swarm.listeners_in_room()) != Some(&local_peer_id.to_string()) {
         return Ok(());
     }
     begin_buffer_operation(
@@ -6761,13 +6790,15 @@ async fn begin_buffer_operation(
         op.state
             .track
             .as_ref()
-            .is_some_and(|t| t.local_audio.is_some() && t.track_id == item.track.track_id)
+            .is_some_and(|t| t.track_id == item.track.track_id)
             && op.kind == kind
-            && swarm.elected_after_loss(&op.state.leader_peer_id)
+            && should_take_over_preparation(swarm, op)
     });
+    // Remote operations include ten extra seconds to receive the commit.
+    // A takeover must not turn that allowance into extra preparation time.
     let deadline = takeover.map_or_else(
         || Instant::now() + BUFFER_OPERATION_TIMEOUT,
-        |op| op.deadline,
+        |op| op.deadline - BUFFER_COMMIT_GRACE,
     );
     let session_id = if let Some(op) = takeover {
         op.state.session_id.clone()
@@ -6787,6 +6818,7 @@ async fn begin_buffer_operation(
         }
     };
     let expected_peers = playback_members(swarm, targets.rendezvous_nodes);
+    local_media.has_room_peers = expected_peers.len() > 1;
     let state = PlaybackState {
         session_id,
         leader_peer_id: local_peer_id.to_string(),
@@ -6849,6 +6881,24 @@ async fn begin_buffer_operation(
     send_buffer_view(ui, buffer, local_peer_id).await;
     send_status(ui, prepare_wait(&operation)).await;
 
+    if failed_audio_sessions.contains(&state.session_id) {
+        // A newly elected coordinator may already have failed this session
+        // as a follower. Resolve it explicitly instead of reviving stale audio.
+        return handle_buffer_prepare_failure(
+            buffer,
+            audio_player,
+            music,
+            failed_audio_sessions,
+            swarm,
+            topic,
+            targets,
+            local_peer_id,
+            &state,
+            "local audio already failed for this session".into(),
+            ui,
+        )
+        .await;
+    }
     let Some(track) = state.track.as_ref() else {
         return Ok(());
     };
@@ -7607,6 +7657,10 @@ fn publish_playback_buffer_status(
     buffered_until_ms: Option<u64>,
     error: Option<String>,
 ) -> Result<RoomPublishOutcome> {
+    let error = error
+        .as_deref()
+        .and_then(Event::cause_label)
+        .map(str::to_owned);
     publish_room_wire_with_outcome(
         swarm,
         topic,
@@ -8000,7 +8054,7 @@ fn finished_playback_role(
 
 fn playback_members(swarm: &Network, infrastructure: &HashSet<PeerId>) -> HashSet<String> {
     swarm
-        .members()
+        .listeners_in_room()
         .into_iter()
         .filter(|id| {
             id.parse::<PeerId>()
@@ -8451,6 +8505,21 @@ mod tests {
         );
         assert!(remote.message.contains("too few listeners"));
         assert_eq!(failed.details["session"], remote.details["session"]);
+        let explained = preparation_failure_event(
+            "playback.remote_cancel",
+            &state,
+            "buffer quorum impossible (1 ready, 1 failed, 2 required) | HTTP 403 https://cdn.example/private",
+        );
+        assert_eq!(
+            explained.details["cause"],
+            "Access refused by media service"
+        );
+        assert!(
+            !serde_json::to_string(&explained)
+                .unwrap()
+                .contains("cdn.example")
+        );
+        assert_eq!(Event::cause_label("https://cdn.example/private"), None);
     }
 
     struct TestBackend {
@@ -9048,6 +9117,91 @@ mod tests {
         (backend, id, address)
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_listeners_continue_online_track_after_coordinator_leaves() {
+        check_online_handoff(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_listeners_finish_preparing_after_coordinator_disconnects() {
+        check_online_handoff(true).await;
+    }
+
+    async fn check_online_handoff(during_prepare: bool) {
+        let (mut owner, first, address) = listen_test_peer("owner", "music", vec![]).await;
+        let (mut a, a_id, a_addr) = listen_test_peer("a", "music", vec![address.clone()]).await;
+        let (mut b, b_id, _) = listen_test_peer("b", "music", vec![address, a_addr]).await;
+        for peer in [&mut owner, &mut a, &mut b] {
+            wait_for_peer_count(peer, 2).await;
+        }
+        let mut song = track("online", 180_000);
+        // Leave the requester's opening HTTP request pending until it exits.
+        let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        if during_prepare {
+            owner
+                .commands
+                .send(NetworkCommand::TestEnableMixer(None))
+                .await
+                .unwrap();
+            song.audio_url = format!("http://{}/audio", stalled.local_addr().unwrap());
+        }
+        owner
+            .commands
+            .send(NetworkCommand::EnqueueTestTrack(song))
+            .await
+            .unwrap();
+        let timeout = Duration::from_secs(15);
+        for peer in [&mut a, &mut b] {
+            peer.recv_matching(timeout, |e| match e {
+                UiEvent::PlaybackBuffer(Some(v)) if during_prepare && v.eligible_peers == 3 => {
+                    Some(())
+                }
+                UiEvent::Playback(Some(v))
+                    if !during_prepare
+                        && v.title == "online"
+                        && v.leader_peer_id == first.to_string() =>
+                {
+                    Some(())
+                }
+                _ => None,
+            })
+            .await;
+        }
+        if during_prepare {
+            owner.task.abort();
+        } else {
+            owner
+                .commands
+                .send(NetworkCommand::LeaveRoom)
+                .await
+                .unwrap();
+        }
+        let successor = a_id.to_string().min(b_id.to_string());
+        for peer in [&mut a, &mut b] {
+            let mut reissued = false;
+            peer.recv_matching(timeout, |e| match e {
+                UiEvent::Log(e) if during_prepare && e.code == "playback.waiting" => {
+                    assert_eq!(e.details["expected"], 2);
+                    assert_eq!(e.details["required"], 2);
+                    reissued = true;
+                    None
+                }
+                UiEvent::Playback(Some(v))
+                    if v.title == "online" && v.leader_peer_id == successor =>
+                {
+                    Some(())
+                }
+                UiEvent::Log(e) if e.code == "playback.quorum_failed" => panic!("{e:?}"),
+                _ => None,
+            })
+            .await;
+            assert!(!during_prepare || reissued);
+        }
+        owner.abort();
+        a.abort();
+        b.abort();
+    }
+
     async fn test_media_client(peer: &TestBackend) -> crate::local_audio::Client {
         let (tx, rx) = tokio::sync::oneshot::channel();
         peer.commands
@@ -9133,6 +9287,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn bilibili_412_listener_prepares_from_a_partially_buffered_room_peer() {
+        check_bilibili_peer_audio(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_remaining_listeners_share_audio_after_bilibili_lookup_failure() {
+        check_bilibili_peer_audio(true).await;
+    }
+
+    async fn check_bilibili_peer_audio(after_departure: bool) {
         use std::sync::Arc;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -9164,7 +9327,12 @@ mod tests {
                 }
                 if path.starts_with("GET /view?") {
                     count.fetch_add(1, Ordering::Relaxed);
-                    socket.write_all(b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                    let status = if after_departure {
+                        "403 Forbidden"
+                    } else {
+                        "412 Precondition Failed"
+                    };
+                    socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
                 } else if path.starts_with("GET /primary ") {
                     probes.fetch_add(1, Ordering::Relaxed);
                     socket.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
@@ -9185,8 +9353,26 @@ mod tests {
             }
         });
         let (mut donor, donor_id, direct) = listen_test_peer("donor", "music", vec![]).await;
-        let (mut listener, _, _) = listen_test_peer("listener", "music", vec![direct]).await;
+        let (mut listener, _, _) =
+            listen_test_peer("listener", "music", vec![direct.clone()]).await;
         wait_for_peer_count(&mut donor, 1).await;
+        if after_departure {
+            let (departing, _, _) = listen_test_peer("leaving", "music", vec![direct]).await;
+            wait_for_peer_count(&mut donor, 2).await;
+            wait_for_peer_count(&mut listener, 2).await;
+            departing
+                .commands
+                .send(NetworkCommand::LeaveRoom)
+                .await
+                .unwrap();
+            for peer in [&mut donor, &mut listener] {
+                peer.recv_matching(Duration::from_secs(15), |event| {
+                    matches!(event, UiEvent::PeerCount(1)).then_some(())
+                })
+                .await;
+            }
+            departing.abort();
+        }
         donor
             .commands
             .send(NetworkCommand::TestEnableMixer(None))
@@ -9242,9 +9428,17 @@ mod tests {
             })
             .await;
         assert!(direct_bytes < 120_000 * crate::buffered_audio::BYTES_PER_MS);
+        let mut committed = false;
         donor
-            .recv_matching(Duration::from_secs(15), |e| {
-                matches!(e, UiEvent::Playback(Some(view)) if view.playing).then_some(())
+            .recv_matching(Duration::from_secs(15), |e| match e {
+                UiEvent::Log(log) if log.code == "playback.committed" => {
+                    assert_eq!(log.details["ready"], 2);
+                    assert_eq!(log.details["required"], 2);
+                    committed = true;
+                    None
+                }
+                UiEvent::Playback(Some(view)) if view.playing && committed => Some(()),
+                _ => None,
             })
             .await;
         let seek = 61_123;

@@ -203,6 +203,14 @@ impl Network {
         members.insert(self.local_peer_id().to_string());
         members
     }
+    /// Keep the signed electorate intact. Only playback discounts a partition
+    /// once the overlay has had time to repair it, including via a bridge.
+    pub fn listeners_in_room(&self) -> BTreeSet<String> {
+        let mut members = self.members();
+        let local = self.local_peer_id().to_string();
+        members.retain(|id| id == &local || !self.route_lost(id));
+        members
+    }
     pub fn remember_seed(&mut self, addr: Multiaddr) {
         if let Some(p) = peer_id_from_multiaddr(&addr) {
             self.seed_addresses
@@ -1245,16 +1253,21 @@ impl Network {
         let local = self.local_peer_id().to_string();
         prior != local
             && self.lost_member(prior)
-            && self.members().iter().find(|id| !self.lost_member(id)) == Some(&local)
+            && self.listeners_in_room().first() == Some(&local)
     }
     pub fn lost_member(&self, p: &str) -> bool {
+        if p == self.local_peer_id().to_string() {
+            return self.room.is_none();
+        }
         self.room.as_ref().is_none_or(|r| {
             self.directory
                 .records
                 .get(p)
                 .is_none_or(|v| v.record.room.as_ref() != Some(r))
-        }) || self
-            .lost
+        }) || self.route_lost(p)
+    }
+    fn route_lost(&self, p: &str) -> bool {
+        self.lost
             .get(p)
             .is_some_and(|t| t.elapsed() >= Duration::from_secs(5))
     }

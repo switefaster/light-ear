@@ -207,7 +207,8 @@ Current rules:
 
 ### Playback Rules
 
-- The queue head’s requester leads its start while present. If the requester leaves, the first remaining member in peer-ID order takes over.
+- The queue head’s requester leads its start while present. Otherwise the first available member in peer-ID order takes over. For all sources a replacement coordinator continues active playback at the current position, or reissues a pending preparation with the same session, reserved item and remaining deadline.
+- Preparation, coordinator election and playback health exclude signed departures immediately and discount unreachable members after five seconds of route repair. Members reached through bridges remain eligible. Signed directory membership and vote thresholds are unchanged. A two-listener room requires both listeners.
 - The expected ready set includes real room peers only: local peer included, relay/rendezvous infrastructure excluded.
 - New start, seek, and resume paths use `PlaybackBufferPrepare`,
   `PlaybackBufferStatus`, and `PlaybackBufferCancel` as temporary coordination
@@ -283,7 +284,9 @@ Bilibili uses HTTP Range. Local audio uses the same sparse player byte cache and
 
 The Bilibili downloader keeps up to two alternative CDN URLs from the same rendition locally. It uses the existing three-attempt budget, preserves HTTP 429 backoff, and checks the total length against the initial probe or prefetched opening. The backup list is excluded from serialization.
 
-After HTTP 412 during resolution or an exhausted initial range request, a listener with room peers can switch to peer audio before passing any bytes to the decoder. It signs a request binding the room, full BV/part/CID track identity, and duration. A supplier copies only the requested time window from its decoded buffer. It encodes up to 250 ms as 48 kHz stereo PCM16 and signs the stream identity, timestamp and bytes. The data plane checks the supplier's signed room membership. Verified slices use the existing media routes, upload accounting, and disk cache. The first slice after a seek ends at the next shared time boundary so subsequent listeners can reuse the same pieces. A missing slice follows the existing 90-second source wait. Older clients can continue their own HTTP playback. Supplying and forwarding this format requires an updated client.
+After HTTP 412 during resolution or an exhausted initial range request, a listener with room peers can switch to peer audio before passing any bytes to the decoder. Other lookup and opening failures can also switch once before the first ready window. The player discards partial PCM and the original workers' event channel before restarting the decoder under the same operation and deadline. Terminal failures report only controlled error categories.
+
+The listener signs a request binding the room, full BV/part/CID track identity, and duration. A supplier copies only the requested time window from its decoded buffer. It encodes up to 250 ms as 48 kHz stereo PCM16 and signs the stream identity, timestamp and bytes. The data plane checks the supplier's signed room membership. Verified slices use the existing media routes, upload accounting, and disk cache. The first slice after a seek ends at the next shared time boundary so subsequent listeners can reuse the same pieces. A missing slice follows the existing 90-second source wait. Older clients can continue their own HTTP playback. Supplying and forwarding this format requires an updated client.
 
 The binary `/light-ear/media/1` protocol carries requests, availability and pieces between established reciprocal tree neighbors. Gateways combine outstanding requests for identical pieces. Both trees can carry distinct pieces concurrently. Confirmed delivery time, pending bytes and advertised upload utilization influence supplier selection. Device upload limits include foreign-room traffic, which also spends the existing room transit budget. Public circuits follow the overlay's health policy. Signed directory observations expose per-edge media bytes and the worst room receiver's p95.
 

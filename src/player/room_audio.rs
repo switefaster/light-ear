@@ -59,7 +59,64 @@ impl SharedBytes {
 
 pub(crate) struct BufferedSource(SharedPcm);
 
+pub(super) struct Opening {
+    pub(super) events: mpsc::UnboundedReceiver<AudioPlayerEvent>,
+    pub(super) request: Descriptor,
+}
+
 impl AudioPlayer {
+    pub(super) fn drain_room_opening(&mut self, events: &mut Vec<AudioPlayerEvent>) {
+        let Some(session) = &mut self.streaming else {
+            return;
+        };
+        let Some(opening) = &mut session.opening else {
+            return;
+        };
+        while let Ok(event) = opening.events.try_recv() {
+            if let AudioPlayerEvent::Failed {
+                operation_id,
+                session_id,
+                track_id,
+                error,
+                ..
+            } = &event
+                && session.session_id == *session_id
+                && session.track_id == *track_id
+                && session.decoder_operation == *operation_id
+                && !session.bytes.prepared_once()
+                && !session.bytes.peer_stream()
+                && let Some(client) = self.pieces.clone()
+            {
+                // Both workers can report the same opening failure. Drop their
+                // channel and partial PCM before reusing this operation and deadline.
+                let request = session.opening.take().unwrap().request;
+                session.bytes.cancel();
+                session.bytes = SharedBytes::new();
+                session
+                    .bytes
+                    .set_input(Input::Peers(Arc::new((request, client))));
+                session.restart_decoder(
+                    operation_id.clone(),
+                    session_id.clone(),
+                    session.track.clone(),
+                    self.position_ms,
+                    self.event_tx.clone(),
+                );
+                events.push(AudioPlayerEvent::DownloadStatus {
+                    operation_id: operation_id.clone(),
+                    session_id: session_id.clone(),
+                    track_id: track_id.clone(),
+                    event: crate::diagnostics::Event::warn(
+                        "media.bilibili_blocked",
+                        "This device could not open Bilibili audio. Looking for buffered audio from room members.",
+                    ).cause(error),
+                });
+                break;
+            }
+            events.push(event);
+        }
+    }
+
     pub(crate) fn buffered_source(&self, d: &Descriptor) -> Option<BufferedSource> {
         let s = self.streaming.as_ref()?;
         (d.buffered()
@@ -293,6 +350,69 @@ mod tests {
             .unwrap();
         assert_eq!(request.index, 0);
         assert_eq!(request.descriptor.info.root, d.info.root);
+        player.stop();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn invalid_opening_is_replaced_once_without_leaking_worker_failures() {
+        let song = track();
+        let request =
+            audio::request("music", &song, &identity::Keypair::generate_ed25519()).unwrap();
+        let (tx, mut needs) = mpsc::channel(8);
+        let mut player = AudioPlayer::test_mixer();
+        player.pieces = Some(Client {
+            tx,
+            wake: Default::default(),
+        });
+        let (finish, wait) = tokio::sync::oneshot::channel();
+        player
+            .prepare_resolved_stream(
+                &reqwest::Client::new(),
+                Some("start".into()),
+                "session".into(),
+                song,
+                0,
+                Some(request.clone()),
+                async move {
+                    let _ = wait.await;
+                    bail!("late download failure")
+                },
+            )
+            .unwrap();
+        // Wake the real decoder with an invalid opening while the downloader
+        // remains alive, then let both workers fail on the same operation.
+        let old = player.streaming.as_ref().unwrap().bytes.clone();
+        old.set_total(Some(4096));
+        old.append(&[0; 4096], media_cache::ByteRange::new(0, 4095).unwrap());
+        let mut attempts = 0;
+        let first = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                for event in player.drain_events() {
+                    match event {
+                        AudioPlayerEvent::DownloadStatus { event, .. }
+                            if event.code == "media.bilibili_blocked" =>
+                        {
+                            attempts += 1
+                        }
+                        AudioPlayerEvent::Failed { error, .. } => panic!("{error}"),
+                        _ => {}
+                    }
+                }
+                if let Ok(need) = needs.try_recv() {
+                    break need;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempts, 1);
+        assert_eq!(first.descriptor.info.root, request.info.root);
+        assert_eq!(first.index, 0);
+        assert_eq!(player.decoder_operation(), Some("start"));
+        assert!(old.is_canceled());
+        let _ = finish.send(());
+        assert!(player.streaming.as_ref().unwrap().opening.is_none());
         player.stop();
     }
 
