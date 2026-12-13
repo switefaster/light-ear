@@ -195,13 +195,31 @@ impl Balance {
         addresses: &mut [Multiaddr],
         now: Instant,
     ) {
-        addresses.sort_by_cached_key(|address| {
-            let Some(relay) = relay_id(address) else {
-                return (false, false, 0);
-            };
-            let failed = self.failures.contains_key(&(peer, relay));
-            (true, failed, self.score(local, peer, relay, now).to_bits())
-        });
+        // Try each relay once before spending another dial timeout on a
+        // different interface of the same server. Preserve endpoint order.
+        let mut endpoints = HashMap::new();
+        let mut ranked = addresses
+            .iter()
+            .map(|address| {
+                let Some(relay) = relay_id(address) else {
+                    return ((false, false, 0, 0), address.clone());
+                };
+                let failed = self.failures.contains_key(&(peer, relay));
+                let index = endpoints.entry(relay).or_insert(0usize);
+                let key = (
+                    true,
+                    failed,
+                    *index,
+                    self.score(local, peer, relay, now).to_bits(),
+                );
+                *index += 1;
+                (key, address.clone())
+            })
+            .collect::<Vec<_>>();
+        ranked.sort_by_key(|(key, _)| *key);
+        for (slot, (_, address)) in addresses.iter_mut().zip(ranked) {
+            *slot = address;
+        }
     }
 
     fn expire(&mut self, now: Instant) {
@@ -443,6 +461,21 @@ mod tests {
         assert!(winners(&balance) < cold);
         balance.expire(now + FRESH);
         assert_eq!(winners(&balance), cold);
+    }
+
+    #[test]
+    fn callers_try_both_relays_before_repeating_an_endpoint_group() {
+        let (local, peer, a, b) = (id(1), id(2), id(3), id(4));
+        let mut routes = [
+            circuit(a, peer),
+            circuit(a, peer),
+            circuit(b, peer),
+            circuit(b, peer),
+        ];
+        Balance::default().rank(local, peer, &mut routes, Instant::now());
+        assert_ne!(relay_id(&routes[0]), relay_id(&routes[1]));
+        assert_eq!(routes[0], routes[2]);
+        assert_eq!(routes[1], routes[3]);
     }
 
     #[test]

@@ -22,6 +22,7 @@ const MAX_LEARNED_RELAYS: usize = 2;
 struct RelayReservation {
     endpoints: Vec<Multiaddr>,
     next_endpoint: usize,
+    dialing: Option<libp2p::swarm::ConnectionId>,
     listener: Option<ListenerId>,
     retry_at: Instant,
     retry_delay: Duration,
@@ -29,7 +30,9 @@ struct RelayReservation {
 
 impl RelayReservation {
     fn retry(&mut self, now: Instant) {
+        self.dialing = None;
         self.listener = None;
+        self.next_endpoint = (self.next_endpoint + 1) % self.endpoints.len();
         self.retry_at = now + self.retry_delay;
         self.retry_delay = (self.retry_delay * 2).min(Duration::from_secs(60));
     }
@@ -266,6 +269,7 @@ impl Network {
             RelayReservation {
                 endpoints: vec![endpoint],
                 next_endpoint: 0,
+                dialing: None,
                 listener: None,
                 retry_at: Instant::now(),
                 retry_delay: Duration::from_secs(5),
@@ -279,13 +283,41 @@ impl Network {
     }
 
     async fn maintain_reservations(&mut self, now: Instant, ui: &mpsc::Sender<UiEvent>) {
-        for reservation in self.reservations.values_mut() {
-            if reservation.listener.is_some() || reservation.retry_at > now {
+        for (&peer, reservation) in &mut self.reservations {
+            if reservation.listener.is_some()
+                || reservation.dialing.is_some()
+                || reservation.retry_at > now
+            {
                 continue;
             }
             let endpoint = reservation.endpoints[reservation.next_endpoint].clone();
-            reservation.next_endpoint =
-                (reservation.next_endpoint + 1) % reservation.endpoints.len();
+            // Establish each relay's control socket independently. An implicit
+            // relay listener dial would reuse our inbound TCP port on every route.
+            if !self.inner.is_connected(&peer) {
+                let opts = DialOpts::peer_id(peer)
+                    .addresses(vec![endpoint])
+                    .condition(PeerCondition::DisconnectedAndNotDialing)
+                    .allocate_new_port()
+                    .build();
+                let id = opts.connection_id();
+                match self.inner.dial(opts) {
+                    Ok(()) => reservation.dialing = Some(id),
+                    Err(err) => {
+                        reservation.retry(now);
+                        send_status(
+                            ui,
+                            Event::detail(
+                                "network.relay_dial_failed",
+                                "Could not start a relay connection. Another attempt is scheduled.",
+                            )
+                            .reference("peer", peer)
+                            .cause(err),
+                        )
+                        .await;
+                    }
+                }
+                continue;
+            }
             let circuit = endpoint.with(Protocol::P2pCircuit);
             match self.inner.listen_on(circuit.clone()) {
                 Ok(listener) => {
@@ -295,7 +327,8 @@ impl Network {
                         Event::detail(
                             "network.reserving",
                             "Requesting an inbound relay reservation.",
-                        ),
+                        )
+                        .reference("peer", peer),
                     )
                     .await;
                 }
@@ -306,12 +339,37 @@ impl Network {
                         Event::warn(
                             "network.reservation_failed",
                             "The relay reservation could not be opened. Another attempt is scheduled.")
+                            .reference("peer", peer)
                             .cause(err),
                     )
                     .await;
                 }
             }
         }
+    }
+
+    pub fn relay_connected(&mut self, peer: PeerId) {
+        if let Some(r) = self.reservations.get_mut(&peer) {
+            r.dialing = None;
+            r.retry_at = Instant::now();
+        }
+    }
+
+    pub fn relay_dial_failed(&mut self, id: libp2p::swarm::ConnectionId) -> Option<Event> {
+        let (peer, r) = self
+            .reservations
+            .iter_mut()
+            .find(|(_, r)| r.dialing == Some(id))?;
+        let delay = r.retry_delay;
+        r.retry(Instant::now());
+        Some(
+            Event::warn(
+                "network.relay_dial_failed",
+                "A relay connection failed. Retrying this relay independently.",
+            )
+            .reference("peer", peer)
+            .field("retry_seconds", delay.as_secs()),
+        )
     }
 
     pub fn listen_address_changed(&mut self, address: &Multiaddr) {
@@ -330,15 +388,22 @@ impl Network {
         }
     }
 
-    pub fn reservation_closed(&mut self, listener: ListenerId) {
-        if let Some(r) = self
+    pub fn reservation_closed(&mut self, listener: ListenerId) -> Option<Event> {
+        let (peer, r) = self
             .reservations
-            .values_mut()
-            .find(|r| r.listener == Some(listener))
-        {
-            r.retry(Instant::now());
-            self.announce = true;
-        }
+            .iter_mut()
+            .find(|(_, r)| r.listener == Some(listener))?;
+        let delay = r.retry_delay;
+        r.retry(Instant::now());
+        self.announce = true;
+        Some(
+            Event::warn(
+                "network.reservation_closed",
+                "An inbound relay reservation closed. Another attempt is scheduled.",
+            )
+            .reference("peer", peer)
+            .field("retry_seconds", delay.as_secs()),
+        )
     }
     fn addresses(&self, p: &str) -> Vec<Multiaddr> {
         let mut addresses = self.seed_addresses.get(p).cloned().unwrap_or_default();

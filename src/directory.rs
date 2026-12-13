@@ -91,12 +91,24 @@ pub fn presence_addresses<'a>(addrs: impl Iterator<Item = &'a Multiaddr>) -> Vec
     let (circuits, direct): (BTreeSet<_>, BTreeSet<_>) = addrs
         .filter(|a| shareable(a))
         .partition(|a| crate::connection_state::is_relay_address(a));
-    // Keep one advertised reservation even on hosts with many public interfaces.
-    circuits
+    // A relay may list many public interfaces. Give distinct reservations
+    // and a direct route priority over duplicate endpoints.
+    let mut seen = BTreeSet::new();
+    let (primary, extra): (Vec<_>, Vec<_>) = circuits.into_iter().partition(|addr| {
+        addr.iter()
+            .find_map(|p| match p {
+                Protocol::P2p(peer) => Some(peer),
+                _ => None,
+            })
+            .is_some_and(|peer| seen.insert(peer))
+    });
+    primary
         .iter()
         .take(1)
-        .chain(&direct)
-        .chain(circuits.iter().skip(1))
+        .chain(direct.iter().take(1))
+        .chain(primary.iter().skip(1))
+        .chain(direct.iter().skip(1))
+        .chain(&extra)
         .take(MAX_ADDRESSES)
         .map(ToString::to_string)
         .collect()
@@ -322,7 +334,19 @@ mod tests {
             .parse()
             .unwrap();
         addrs.extend([public.clone(), public.clone(), private.clone()]);
+        let other = identity::Keypair::generate_ed25519().public().to_peer_id();
+        addrs.extend((1..=12).map(|port| {
+            format!("/ip4/1.1.1.1/tcp/{port}/p2p/{other}/p2p-circuit")
+                .parse::<Multiaddr>()
+                .unwrap()
+        }));
         let advertised = presence_addresses(addrs.iter());
+        assert!(
+            advertised
+                .iter()
+                .any(|addr| addr.contains(&other.to_string()))
+        );
+        assert!(advertised.iter().any(|addr| !addr.contains("p2p-circuit")));
         assert_eq!(advertised.len(), MAX_ADDRESSES);
         assert_eq!(
             advertised

@@ -1914,7 +1914,6 @@ async fn run_network_with_output(
                 if zero_peer_recovery.pop_due_discovery(Instant::now()) {
                     run_zero_peer_recovery(
                         &mut swarm,
-                        &relay_addrs,
                         &rendezvous_nodes,
                         &rendezvous_namespace,
                         &rendezvous_cookies,
@@ -2159,7 +2158,18 @@ async fn handle_swarm_event(
             .await;
         }
         SwarmEvent::ExpiredListenAddr { address, .. } => swarm.listen_address_changed(&address),
-        SwarmEvent::ListenerClosed { listener_id, .. } => swarm.reservation_closed(listener_id),
+        SwarmEvent::ListenerClosed {
+            listener_id,
+            reason,
+            ..
+        } => {
+            if let Some(mut event) = swarm.reservation_closed(listener_id) {
+                if let Err(err) = reason {
+                    event = event.cause(err);
+                }
+                send_status(ui, event).await;
+            }
+        }
         SwarmEvent::ExternalAddrConfirmed { address } => {
             swarm.listen_address_changed(&address);
             send_status(
@@ -2222,6 +2232,7 @@ async fn handle_swarm_event(
             apply_connection_effects(swarm, connections, ui, rendezvous_nodes, effects).await;
 
             if rendezvous_nodes.contains(&peer_id) {
+                swarm.relay_connected(peer_id);
                 swarm.schedule_relay_seeds();
                 register_with_rendezvous_node(swarm, peer_id, rendezvous_namespace, ui).await;
                 discover_rendezvous_node(
@@ -2388,6 +2399,9 @@ async fn handle_swarm_event(
         SwarmEvent::Behaviour(BehaviourEvent::Mdns(mdns::Event::Discovered(list))) => {
             let mut discovered = false;
             for (peer_id, address) in list {
+                if rendezvous_nodes.contains(&peer_id) {
+                    continue;
+                }
                 discovered = true;
                 swarm.bootstrap_dial(peer_id, vec![address.clone()]);
                 let effects =
@@ -2606,7 +2620,7 @@ async fn handle_swarm_event(
         }
         SwarmEvent::Behaviour(BehaviourEvent::Gossipsub(
             gossipsub::Event::GossipsubNotSupported { peer_id },
-        )) => {
+        )) if !rendezvous_nodes.contains(&peer_id) => {
             send_status(
                 ui,
                 Event::warn(
@@ -2752,6 +2766,10 @@ async fn handle_swarm_event(
             connection_id,
             ..
         } => {
+            if let Some(event) = swarm.relay_dial_failed(connection_id) {
+                send_status(ui, event.cause(error)).await;
+                return;
+            }
             if swarm.retry_relay(connection_id) {
                 return;
             }
@@ -2800,14 +2818,13 @@ async fn retry_gossip_warmup_promotions(
 
 async fn run_zero_peer_recovery(
     swarm: &mut Network,
-    relay_addrs: &[Multiaddr],
     rendezvous_nodes: &HashSet<PeerId>,
     namespace: &rendezvous::Namespace,
     rendezvous_cookies: &HashMap<PeerId, rendezvous::Cookie>,
     sync_announcements: &mut SyncAnnouncementState,
     ui: &mpsc::Sender<UiEvent>,
 ) {
-    ensure_rendezvous_connections(swarm, relay_addrs, rendezvous_nodes, ui).await;
+    // The overlay maintains each relay independently, even while isolated.
     register_with_rendezvous_nodes(swarm, rendezvous_nodes, namespace, ui).await;
     discover_rendezvous_peers(
         swarm,
@@ -2819,52 +2836,6 @@ async fn run_zero_peer_recovery(
     )
     .await;
     schedule_sync_burst(sync_announcements);
-}
-
-async fn ensure_rendezvous_connections(
-    swarm: &mut Network,
-    relay_addrs: &[Multiaddr],
-    rendezvous_nodes: &HashSet<PeerId>,
-    ui: &mpsc::Sender<UiEvent>,
-) {
-    for relay_addr in relay_addrs {
-        let Some(peer_id) = peer_id_from_multiaddr(relay_addr) else {
-            continue;
-        };
-        if !rendezvous_nodes.contains(&peer_id) || is_peer_connected(swarm, peer_id) {
-            continue;
-        }
-
-        let dial_opts = DialOpts::peer_id(peer_id)
-            .addresses(vec![relay_addr.clone()])
-            .condition(PeerCondition::Disconnected)
-            .build();
-        match swarm.dial(dial_opts) {
-            Ok(()) => {
-                send_status(
-                    ui,
-                    Event::detail(
-                        "network.discovery_reconnect",
-                        "Reconnecting to the discovery server.",
-                    )
-                    .reference("peer", peer_id),
-                )
-                .await;
-            }
-            Err(err) => {
-                send_status(
-                    ui,
-                    Event::warn(
-                        "network.discovery_dial_failed",
-                        "Could not reconnect to the discovery server.",
-                    )
-                    .reference("peer", peer_id)
-                    .cause(&err),
-                )
-                .await;
-            }
-        }
-    }
 }
 
 async fn register_with_rendezvous_nodes(
@@ -3036,7 +3007,7 @@ async fn dial_rendezvous_registrations(
     let mut discovered = 0;
     for registration in registrations {
         let peer_id = registration.record.peer_id();
-        if peer_id == local_peer_id {
+        if peer_id == local_peer_id || rendezvous_nodes.contains(&peer_id) {
             continue;
         }
 
@@ -8714,6 +8685,15 @@ mod tests {
     }
 
     async fn test_relay_server() -> (Multiaddr, JoinHandle<()>) {
+        let (endpoint, server, _) = test_relay_with_source_port().await;
+        (endpoint, server)
+    }
+
+    async fn test_relay_with_source_port() -> (
+        Multiaddr,
+        JoinHandle<()>,
+        tokio::sync::oneshot::Receiver<u16>,
+    ) {
         let mut relay = SwarmBuilder::with_new_identity()
             .with_tokio()
             .with_tcp(
@@ -8736,12 +8716,67 @@ mod tests {
                 break address.with(libp2p::multiaddr::Protocol::P2p(*relay.local_peer_id()));
             }
         };
+        let (tx, port) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
+            let mut tx = Some(tx);
             loop {
-                let _ = relay.select_next_some().await;
+                if let SwarmEvent::ConnectionEstablished { endpoint, .. } =
+                    relay.select_next_some().await
+                    && let Some(tx) = tx.take()
+                    && let Some(libp2p::multiaddr::Protocol::Tcp(port)) =
+                        endpoint.get_remote_address().iter().last()
+                {
+                    let _ = tx.send(port);
+                }
             }
         });
-        (endpoint, server)
+        (endpoint, server, port)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn relay_reservations_survive_another_relays_failed_endpoint() {
+        let (a, server_a, port_a) = test_relay_with_source_port().await;
+        let (b, server_b, port_b) = test_relay_with_source_port().await;
+        let relay_ref = |addr| crate::diagnostics::short_ref(peer_id_from_multiaddr(addr).unwrap());
+        let wrong = format!(
+            "/ip4/127.0.0.1/tcp/0/p2p/{}",
+            peer_id_from_multiaddr(&b).unwrap()
+        );
+        let mut client = test_network(BackendConfig {
+            name: "dual".into(),
+            topic: "dual".into(),
+            listen: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
+            peer: vec![],
+            relay: vec![wrong.parse().unwrap(), a.clone(), b.clone()],
+            no_mdns: true,
+        });
+        let mut reserved = HashSet::new();
+        let mut retried = false;
+        client
+            .recv_matching(Duration::from_secs(20), |event| {
+                if let UiEvent::Log(e) = event {
+                    match e.code.as_str() {
+                        "network.relay_dial_failed" if e.details["peer"] == relay_ref(&b) => {
+                            retried = true
+                        }
+                        "network.relay_reserved" => {
+                            reserved.insert(e.details["peer"].as_str().unwrap().to_owned());
+                        }
+                        "network.reservation_closed"
+                        | "network.last_link_closed"
+                        | "network.incompatible" => panic!("{e:?}"),
+                        _ => {}
+                    }
+                }
+                (reserved.len() == 2).then_some(())
+            })
+            .await;
+        assert!(retried);
+        assert_ne!(port_a.await.unwrap(), port_b.await.unwrap());
+        assert_eq!(reserved, HashSet::from([relay_ref(&a), relay_ref(&b)]));
+        client.abort();
+        server_a.abort();
+        server_b.abort();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
