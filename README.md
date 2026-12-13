@@ -43,10 +43,14 @@ Clients register with rendezvous under the shared light-ear.network.v3 namespace
 Run a minimal public relay plus rendezvous node on a reachable host:
 
 ```powershell
-cargo run --bin light-ear-relay -- --port 4001 --secret-key-seed 0
+cargo run --bin light-ear-relay -- --port 4001 --identity-file ./relay.key
 ```
 
-This relay derives its identity from a one-byte seed. Use it for trusted test rooms only.
+The relay creates a random Ed25519 key on first use. On restart it reads the same file and keeps its Peer ID. The default path is `relay.key` in the working directory. For a service, use an absolute path in an existing private, persistent directory owned by the service account. Give each relay its own file. A missing file creates a new identity, so back up the key securely and restore it before starting a replacement server.
+
+The file contains private key material. Never share it with clients or put it in source control. The relay creates files with mode `0600` on Linux and macOS and an owner-only access list on Windows. It refuses to overwrite corrupt or overly permissive files. Restore a known-good backup if a file is damaged.
+
+**Migrating from v0.3.x** — The `--secret-key-seed` option has been removed. Replace it with `--identity-file` and choose a new file. The one-byte seed had only 256 possibilities. Treat all identities made with it as insecure. Rotate one relay at a time. Share the new public address through a trusted channel and replace the old `/p2p/<peer-id>` in saved relay and circuit addresses. Check that peers can reconnect and exchange audio before moving to the next relay.
 
 The relay also serves a small topology dashboard on `127.0.0.1:8080` by default:
 
@@ -57,7 +61,7 @@ http://127.0.0.1:8080/
 Use `--web-addr` to bind it somewhere else, for example on all interfaces:
 
 ```powershell
-cargo run --bin light-ear-relay -- --port 4001 --web-addr 0.0.0.0:8080
+cargo run --bin light-ear-relay -- --port 4001 --identity-file ./relay.key --web-addr 0.0.0.0:8080
 ```
 
 Pass `--no-web` to disable the page. The dashboard shows the relay-observed control-plane topology: active relay connections, rendezvous registrations by namespace, advertised peer addresses, and recent relay/rendezvous events. Direct peer-to-peer edges are not visible to the relay unless clients explicitly report them later.
@@ -71,7 +75,7 @@ Open TCP and UDP on the chosen port. The relay prints its peer id at startup; cl
 If the relay host needs to advertise a specific public address, pass it explicitly:
 
 ```powershell
-cargo run --bin light-ear-relay -- --external-addr /ip4/203.0.113.20/tcp/4001
+cargo run --bin light-ear-relay -- --identity-file ./relay.key --external-addr /ip4/203.0.113.20/tcp/4001
 ```
 
 Client setup fields:

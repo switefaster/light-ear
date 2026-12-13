@@ -20,6 +20,9 @@ connections when direct addresses become usable so relay traffic stays bounded.
 - `src/netease.rs`: NetEase Music song metadata and public MP3 resolution. Share the canonical song ID and public endpoint. Resolve expiring CDN URLs locally for playback and lookahead.
 - `src/bin/light-ear-relay.rs`: public relay/rendezvous node plus topology
   dashboard.
+- `src/bin/light-ear-relay/identity_file.rs` and `identity_windows.rs` manage
+  the relay's persistent Ed25519 key. Each relay needs its own protected
+  `--identity-file`. Never replace a damaged key or restore the one-byte seed.
 - `src-tauri/src/main.rs`: Tauri command bridge into the Rust backend.
 - `desktop/src/main.jsx`: React/Vite desktop UI.
 - `app-icon.png`: original desktop artwork. Generate icons with
@@ -44,6 +47,8 @@ boundaries:
 - `cargo test --lib`
 - `cargo check`
 - `cargo check --bin light-ear-relay`
+- `cargo test --locked --bin light-ear-relay` for identity creation, permissions,
+  concurrent starts and restart behavior. Both CI workflows run these tests.
 - `cargo check --manifest-path src-tauri\Cargo.toml`
 - `npm.cmd run build`
 - Updater manifest generation: `node --test .github/scripts/updater-manifest.test.cjs`

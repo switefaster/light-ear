@@ -3505,6 +3505,7 @@ dependencies = [
  "cpal",
  "form_urlencoded",
  "futures",
+ "libc",
  "libp2p",
  "md5",
  "rand 0.10.4",
@@ -3518,6 +3519,8 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing-subscriber",
+ "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

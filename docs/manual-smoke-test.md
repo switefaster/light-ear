@@ -19,10 +19,12 @@ Recommended topology:
 Start the relay/rendezvous node:
 
 ```powershell
-cargo run --bin light-ear-relay -- --port 4001 --web-addr 0.0.0.0:8080
+cargo run --bin light-ear-relay -- --port 4001 --identity-file ./relay.key
 ```
 
-Open the relay dashboard and note the printed relay peer id:
+Record the printed Peer ID. Restart with the same file and check that the ID
+is unchanged. Additional relays need their own key files and distinct IDs.
+Keep the files private. Open the relay dashboard on the relay host.
 
 ```text
 http://127.0.0.1:8080/

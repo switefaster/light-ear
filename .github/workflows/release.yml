@@ -107,6 +107,9 @@ jobs:
           cargo check --locked --features fdk-aac-decoder
           cargo check --locked --manifest-path src-tauri/Cargo.toml --features fdk-aac-decoder
 
+      - name: Test relay identity storage
+        run: cargo test --locked --bin light-ear-relay --features fdk-aac-decoder
+
       - name: Build relay binary
         run: cargo build --locked --release --bin light-ear-relay --features fdk-aac-decoder
 

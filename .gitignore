@@ -6,6 +6,8 @@
 /.tmp
 /.tauri/*.key
 /.tauri/*.key.pub
+*.key
+.light-ear-identity-*
 
 .env
 .env.*

@@ -3,6 +3,7 @@ use std::{
     error::Error,
     io::{self, Read, Write},
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream},
+    path::PathBuf,
     sync::{Arc, RwLock},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -11,12 +12,15 @@ use std::{
 use clap::Parser;
 use futures::StreamExt;
 use libp2p::{
-    Multiaddr, PeerId, SwarmBuilder, identify, identity, noise, ping, relay, rendezvous,
+    Multiaddr, PeerId, SwarmBuilder, identify, noise, ping, relay, rendezvous,
     swarm::{NetworkBehaviour, SwarmEvent},
     tcp, yamux,
 };
 use serde::Serialize;
 use tracing_subscriber::EnvFilter;
+
+#[path = "light-ear-relay/identity_file.rs"]
+mod identity_file;
 
 const EVENT_LOG_LIMIT: usize = 80;
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(2);
@@ -30,8 +34,9 @@ struct Cli {
     #[arg(long, default_value_t = 4001)]
     port: u16,
 
-    #[arg(long, default_value_t = 0)]
-    secret_key_seed: u8,
+    /// Private Ed25519 key file. Created on first use. Keep a separate file per relay.
+    #[arg(long, default_value = "relay.key")]
+    identity_file: PathBuf,
 
     #[arg(long, value_parser = parse_multiaddr)]
     listen: Vec<Multiaddr>,
@@ -301,7 +306,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .try_init();
 
     let cli = Cli::parse();
-    let local_key = generate_ed25519(cli.secret_key_seed);
+    let local_key = identity_file::load_or_create(&cli.identity_file)?;
     let mut swarm = SwarmBuilder::with_existing_identity(local_key)
         .with_tokio()
         .with_tcp(
@@ -651,12 +656,6 @@ fn ensure_peer_id(address: Multiaddr, peer_id: PeerId) -> Multiaddr {
     } else {
         address.with(libp2p::multiaddr::Protocol::P2p(peer_id))
     }
-}
-
-fn generate_ed25519(secret_key_seed: u8) -> identity::Keypair {
-    let mut bytes = [0_u8; 32];
-    bytes[0] = secret_key_seed;
-    identity::Keypair::ed25519_from_bytes(bytes).expect("fixed-length ed25519 seed")
 }
 
 fn parse_multiaddr(value: &str) -> Result<Multiaddr, String> {

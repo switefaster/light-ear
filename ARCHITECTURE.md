@@ -388,6 +388,10 @@ The desktop UI should keep these behaviours:
 
 ## Relay/Rendezvous Server
 
+`src/bin/light-ear-relay/identity_file.rs` creates a random Ed25519 keypair once and reuses it across restarts. The `--identity-file` path defaults to `relay.key` under the working directory. The file stores libp2p's 64-byte Ed25519 keypair encoding. The relay checks permissions on the open file, verifies the public half against the secret and refuses legacy seed-derived keys. A first start writes and syncs a private temporary file in the target directory and installs it without replacing an existing file. Concurrent starters load the winning identity.
+
+Every deployed relay needs its own key. Rotating it changes the Peer ID used in client addresses, reservations and circuit scoring. Operators distribute updated addresses separately from the desktop updater. Relay selection runs in the client and uses the existing relay and rendezvous protocols.
+
 `light-ear-relay` combines:
 
 - libp2p relay server;

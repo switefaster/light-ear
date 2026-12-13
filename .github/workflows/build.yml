@@ -66,6 +66,9 @@ jobs:
       - name: Run Rust library tests with FDK AAC
         run: cargo test --lib --locked --features fdk-aac-decoder
 
+      - name: Test relay identity storage
+        run: cargo test --locked --bin light-ear-relay
+
       - name: Check Rust crates
         run: |
           cargo check --locked
