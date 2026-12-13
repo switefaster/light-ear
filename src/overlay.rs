@@ -1,3 +1,5 @@
+#[path = "relay_balance.rs"]
+mod relay_balance;
 #[path = "media_transfer.rs"]
 pub(super) mod transfer;
 use super::*;
@@ -70,6 +72,8 @@ pub(super) struct Network {
     pub(super) room_routes_changed: bool,
     seed_addresses: HashMap<String, Vec<Multiaddr>>,
     reservations: BTreeMap<PeerId, RelayReservation>,
+    balance: relay_balance::Balance,
+    dial_seeds_at: Option<Instant>,
     learned_relays: usize,
     circuit_retries: HashMap<String, Instant>,
     next_circuit_dial: Instant,
@@ -178,6 +182,8 @@ impl Network {
             proposed: None,
             seed_addresses: Default::default(),
             reservations: Default::default(),
+            balance: Default::default(),
+            dial_seeds_at: None,
             learned_relays: 0,
             circuit_retries: Default::default(),
             next_circuit_dial: now,
@@ -202,31 +208,36 @@ impl Network {
                 .push(addr);
         }
     }
-    pub fn dial_relay_seeds(&mut self, relay: PeerId) {
+    pub fn schedule_relay_seeds(&mut self) {
+        // Give concurrently connecting reservations a chance to participate.
+        self.dial_seeds_at
+            .get_or_insert_with(|| Instant::now() + Duration::from_millis(500));
+    }
+    fn dial_relay_seeds(&mut self) {
+        self.dial_seeds_at = None;
+        let mut ready = Vec::new();
         for (id, addrs) in &self.seed_addresses {
             let Ok(peer) = id.parse::<PeerId>() else {
                 continue;
             };
-            if peer == relay || self.inner.is_connected(&peer) || self.reachable_without_seed(peer)
-            {
+            if self.inner.is_connected(&peer) || self.reachable_without_seed(peer) {
                 continue;
             }
             let addresses: Vec<_> = addrs
                 .iter()
                 .filter(|addr| {
-                    circuit_relay_endpoint(addr).and_then(|base| peer_id_from_multiaddr(&base))
-                        == Some(relay)
+                    circuit_relay_endpoint(addr)
+                        .and_then(|base| peer_id_from_multiaddr(&base))
+                        .is_some_and(|relay| relay != peer && self.inner.is_connected(&relay))
                 })
                 .cloned()
                 .collect();
             if !addresses.is_empty() {
-                let _ = self.inner.dial(
-                    DialOpts::peer_id(peer)
-                        .addresses(addresses)
-                        .condition(PeerCondition::DisconnectedAndNotDialing)
-                        .build(),
-                );
+                ready.push((peer, addresses));
             }
+        }
+        for (peer, addresses) in ready {
+            let _ = self.dial_ranked(peer, addresses, PeerCondition::DisconnectedAndNotDialing);
         }
     }
     pub fn remember_relay(&mut self, endpoint: Multiaddr, configured: bool) -> Option<PeerId> {
@@ -424,6 +435,9 @@ impl Network {
                 .is_some_and(|links| links.values().any(|(d, _)| *d))
     }
     pub fn link(&mut self, peer: PeerId, id: libp2p::swarm::ConnectionId, direct: Option<bool>) {
+        if direct.is_none() {
+            self.balance.closed(id);
+        }
         self.direct_proof.remove(&peer);
         self.alternate_proof.remove(&peer);
         self.handoffs.remove(&peer);
@@ -446,6 +460,12 @@ impl Network {
         self.announce = true;
     }
     pub fn ping(&mut self, e: ping::Event) {
+        self.balance.ping(
+            e.connection,
+            e.peer,
+            self.reservations.contains_key(&e.peer),
+            e.result.as_ref().ok().copied(),
+        );
         if e.result.is_err() {
             self.congestion(e.peer);
         }
@@ -517,6 +537,9 @@ impl Network {
         let now = Instant::now();
         let local = self.local_peer_id().to_string();
         self.maintain_reservations(now, ui).await;
+        if self.dial_seeds_at.is_some_and(|due| now >= due) {
+            self.dial_relay_seeds();
+        }
         self.refresh_presence(now, &local);
         self.apply_directory(now, &local, ui).await;
         self.report_room_reachability(ui).await;
@@ -524,6 +547,7 @@ impl Network {
         self.check_handoffs(now, &local, ui).await;
         self.try_introduction(now);
         self.repair_circuit(now, &local, ui).await;
+        self.balance_relays(now, ui).await;
         self.sample_delivery(now, &local);
     }
     fn refresh_presence(&mut self, now: Instant, local: &str) {
@@ -904,6 +928,7 @@ impl Network {
             .filter(is_relay_address)
             .filter_map(|addr| normalize_peer_address(peer, addr))
             .collect();
+        let advertised = addresses.len();
         // Peers can share a relay even when its address is LAN-scoped or the
         // destination's first directory record predates its reservation.
         for (relay, reservation) in &self.reservations {
@@ -917,6 +942,12 @@ impl Network {
                 );
             }
         }
+        let local = *self.local_peer_id();
+        let now = Instant::now();
+        self.balance
+            .rank(local, peer, &mut addresses[..advertised], now);
+        self.balance
+            .rank(local, peer, &mut addresses[advertised..], now);
         let mut seen = HashSet::new();
         addresses.retain(|addr| seen.insert(addr.clone()));
         addresses
@@ -981,6 +1012,7 @@ impl Network {
                 self.circuit_retries
                     .insert(peer.to_string(), now + Duration::from_secs(15));
                 let dial = DialOpts::peer_id(peer)
+                    .override_dial_concurrency_factor(std::num::NonZeroU8::MIN)
                     .addresses(addresses)
                     .condition(PeerCondition::Always)
                     .build();
@@ -1054,12 +1086,7 @@ impl Network {
                     id,
                     (now + Duration::from_secs(10 << attempt.min(6)), attempt),
                 );
-                let _ = self.dial(
-                    DialOpts::peer_id(peer)
-                        .addresses(addresses)
-                        .condition(PeerCondition::DisconnectedAndNotDialing)
-                        .build(),
-                );
+                let _ = self.dial_ranked(peer, addresses, PeerCondition::DisconnectedAndNotDialing);
             }
         }
     }
@@ -1348,6 +1375,9 @@ impl Network {
             }
             if direct == Some(false) {
                 *self.circuit_received.entry(via).or_default() += msg.data.len() as u64;
+                if let Some(id) = connection {
+                    self.balance.delivered(id, now);
+                }
             }
         }
         if !joined

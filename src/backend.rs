@@ -2193,6 +2193,7 @@ async fn handle_swarm_event(
         } => {
             let is_relayed =
                 endpoint.is_relayed() || is_relay_address(endpoint.get_remote_address());
+            let relay = swarm.observe_endpoint(connection_id, peer_id, &endpoint);
             if let Some(id) = circuit_relay_endpoint(endpoint.get_remote_address())
                 .and_then(|relay| swarm.remember_relay(relay, false))
             {
@@ -2201,17 +2202,26 @@ async fn handle_swarm_event(
             if !rendezvous_nodes.contains(&peer_id) {
                 swarm.link(peer_id, connection_id, Some(!is_relayed));
             }
-            let effects = connections.connection_established(
+            let mut effects = connections.connection_established(
                 peer_id,
                 connection_id,
                 is_relayed,
                 rendezvous_nodes.contains(&peer_id),
                 Instant::now(),
             );
+            if let Some(relay) = relay {
+                for effect in &mut effects {
+                    if let ConnectionEffect::Status(event) = effect
+                        && event.code == "network.circuit_connected"
+                    {
+                        *event = event.clone().reference("relay", relay);
+                    }
+                }
+            }
             apply_connection_effects(swarm, connections, ui, rendezvous_nodes, effects).await;
 
             if rendezvous_nodes.contains(&peer_id) {
-                swarm.dial_relay_seeds(peer_id);
+                swarm.schedule_relay_seeds();
                 register_with_rendezvous_node(swarm, peer_id, rendezvous_namespace, ui).await;
                 discover_rendezvous_node(
                     swarm,
@@ -2278,6 +2288,9 @@ async fn handle_swarm_event(
         } => {
             let was_relayed =
                 endpoint.is_relayed() || is_relay_address(endpoint.get_remote_address());
+            if was_relayed && cause.is_some() {
+                swarm.circuit_failed(connection_id);
+            }
             swarm.link(peer_id, connection_id, None);
             let mut effects =
                 connections.connection_closed(peer_id, connection_id, was_relayed, num_established);
@@ -2732,7 +2745,15 @@ async fn handle_swarm_event(
                 apply_connection_effects(swarm, connections, ui, rendezvous_nodes, effects).await;
             }
         },
-        SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
+        SwarmEvent::OutgoingConnectionError {
+            peer_id,
+            error,
+            connection_id,
+            ..
+        } => {
+            if swarm.retry_relay(connection_id) {
+                return;
+            }
             if let Some(peer_id) = peer_id {
                 let effects = connections.outgoing_connection_error(
                     peer_id,
@@ -3049,13 +3070,11 @@ async fn dial_rendezvous_registrations(
             continue;
         }
         let address_count = addresses.len();
-        let mut addresses = prioritize_multiaddrs(addresses);
-        addresses.sort_by_key(is_relay_address);
-        let dial_opts = DialOpts::peer_id(peer_id)
-            .addresses(addresses)
-            .condition(PeerCondition::Disconnected)
-            .build();
-        match swarm.dial(dial_opts) {
+        match swarm.dial_ranked(
+            peer_id,
+            prioritize_multiaddrs(addresses),
+            PeerCondition::DisconnectedAndNotDialing,
+        ) {
             Ok(()) => {
                 send_status(
                     ui,
@@ -8652,6 +8671,74 @@ mod tests {
             }
         });
         (endpoint, server)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_relay_seeds_restore_audio_after_selected_relay_stops() {
+        use libp2p::multiaddr::Protocol;
+        let (a, server_a) = test_relay_server().await;
+        let (b, server_b) = test_relay_server().await;
+        let relays = vec![a.clone(), b.clone()];
+        let config = |name: &str, peer| BackendConfig {
+            name: name.into(),
+            topic: "two-relays".into(),
+            listen: vec!["/memory/1".parse().unwrap()],
+            peer,
+            relay: relays.clone(),
+            no_mdns: true,
+        };
+        let mut west = test_network(config("west", vec![]));
+        let west_id = wait_for_local_peer(&mut west).await;
+        for _ in 0..2 {
+            west.recv_matching(Duration::from_secs(12), |e| {
+                matches!(e, UiEvent::Log(e) if e.code == "network.listening" && e.details["circuit"] == true).then_some(())
+            }).await;
+        }
+        let seeds = relays
+            .iter()
+            .cloned()
+            .map(|a| a.with(Protocol::P2pCircuit).with(Protocol::P2p(west_id)))
+            .collect();
+        let mut east = test_network(config("east", seeds));
+        let selected = |e| match e {
+            UiEvent::Log(e) if e.code == "network.circuit_connected" => {
+                e.details["relay"].as_str().map(str::to_owned)
+            }
+            _ => None,
+        };
+        let first = east.recv_matching(Duration::from_secs(15), selected).await;
+        wait_for_peer_count(&mut west, 1).await;
+        west.commands
+            .send(NetworkCommand::Chat("first route".into()))
+            .await
+            .unwrap();
+        wait_for_history_text(&mut east, "first route").await;
+        let relay_ref = |addr| crate::diagnostics::short_ref(peer_id_from_multiaddr(addr).unwrap());
+        if first == relay_ref(&a) {
+            server_a.abort();
+        } else {
+            assert_eq!(first, relay_ref(&b));
+            server_b.abort();
+        }
+        let second = east.recv_matching(Duration::from_secs(35), selected).await;
+        assert_ne!(first, second);
+        east.commands
+            .send(NetworkCommand::Chat("second route".into()))
+            .await
+            .unwrap();
+        wait_for_history_text(&mut west, "second route").await;
+        let file = crate::local_audio::tests::wav(10);
+        let descriptor = import_test_audio(&mut west, &file, "two-relays").await;
+        let client = test_media_client(&east).await;
+        let piece = time::timeout(Duration::from_secs(20), client.fetch(&descriptor, 1, false))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(piece.valid(&descriptor, 1));
+        west.abort();
+        east.abort();
+        server_a.abort();
+        server_b.abort();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -19,6 +19,8 @@ npx --yes @tauri-apps/cli@^2 dev
 
 Enter a display name to connect. Relay and direct peer addresses are optional, and you can turn mDNS off. The app remembers the display name and relay addresses you last connected with on this device. Clear the relay field and connect to save an empty list.
 
+With multiple relays, the client spreads connections across them and favors paths with better audio delivery, lower load and shorter ping times. If a relay struggles, the client can test another circuit while keeping the existing one open. Direct connections remain preferred.
+
 The public room browser lists rooms in your connected network. Select a room or enter a name to create one. **Settings → Leave room** returns to the browser on the same connection. Settings also contains the local playback device, media transfer controls, and searchable status log.
 
 **Settings → Status log** shows this launch. Turn on **Show diagnostics** for peer references, buffer thresholds and retry details. Logs save automatically. **Open log folder** opens the daily JSONL files and **Export this launch** saves a copy for troubleshooting. Files rotate at 5 MiB, with up to 50 MiB kept for 14 days.

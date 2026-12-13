@@ -15,6 +15,7 @@ connections when direct addresses become usable so relay traffic stays bounded.
 - `src/backend.rs`: main libp2p runtime, protocol message handling, history sync,
   queue sync, voting, playback state sync, relay-to-direct promotion.
 - `src/directory.rs`, `src/topology.rs`, `src/overlay.rs`, `src/observed_gossip.rs`: signed discovery, bridge detection, room forwarding trees and connection-level delivery observations.
+- `src/relay_balance.rs` ranks circuit dials per peer pair and checks replacement circuits using local latency, load and verified delivery observations.
 - `src/core.rs`: shared protocol and UI-facing data types plus small utilities.
 - `src/netease.rs`: NetEase Music song metadata and public MP3 resolution. Share the canonical song ID and public endpoint. Resolve expiring CDN URLs locally for playback and lookahead.
 - `src/bin/light-ear-relay.rs`: public relay/rendezvous node plus topology
@@ -82,6 +83,7 @@ Keep their real libp2p transports and run the full suite with both decoder confi
 - Run `cargo test --lib --locked` with loopback TCP, then repeat with `--features fdk-aac-decoder`. The local audio fixtures cover codec output, distant seek, shared-bridge reuse, congestion, and source loss.
 - The v3 directory is network-wide. Keep memberships and vote electorates independent of transport neighbors and transient forwarding subscriptions. Directory request-response carries discovery records only. Room data and probes use the two gossipsub trees. Keep browse, join and leave on the same swarm identity.
 - Keep relay reservations independent of measured room payload. Require delivery evidence and the handoff grace before releasing a live fallback circuit.
+- Keep ranked relay attempts sequential. Only verified received pieces contribute to throughput. Run `two_relay_seeds_restore_audio_after_selected_relay_stops` for relay failover changes.
 - A peer using an outbound circuit should also reserve an inbound route on that relay. Retry closed reservation listeners. After bridge loss, try the remaining signed room members through their advertised circuits or a locally known relay. Keep circuit-repair retries independent of direct-introduction backoff and local relay addresses out of the public directory.
 
 - Enqueue always appends to the queue and does not require a vote. Keep the

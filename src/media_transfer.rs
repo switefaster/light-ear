@@ -857,6 +857,8 @@ impl Network {
                         }))
                         && p.valid(&f.req.d, key.2)
                 }) {
+                    self.balance
+                        .media(connection_id, start, p.bytes.len(), Instant::now());
                     if f.req.d.buffered() && self.media.copies.len() < 8192 {
                         self.media
                             .copies
@@ -892,7 +894,10 @@ impl Network {
                 }
             }
             rr::Event::OutboundFailure {
-                request_id, error, ..
+                request_id,
+                connection_id,
+                error,
+                ..
             } => {
                 if let Some(PendingRequest {
                     key,
@@ -906,6 +911,7 @@ impl Network {
                         error,
                         rr::OutboundFailure::Timeout | rr::OutboundFailure::ConnectionClosed
                     ) {
+                        self.balance.failed(connection_id);
                         self.congestion(p)
                     }
                     let s = self.media.links.entry(p.to_string()).or_default();
@@ -928,6 +934,9 @@ impl Network {
                 ..
             } => {
                 if let Some((bytes, lane)) = self.media.sent.remove(&request_id) {
+                    if bytes > 0 {
+                        self.balance.sent(connection_id, Instant::now());
+                    }
                     self.media.lane_bytes[lane] += bytes as u64;
                     let s = self.media.links.entry(peer.to_string()).or_default();
                     s.tx += bytes as u64;
