@@ -43,6 +43,9 @@ pub struct PlaybackTrack {
     pub part: usize,
     pub duration_ms: u64,
     pub audio_url: String,
+    // Alternative CDN endpoints belong to this listener's resolved rendition.
+    #[serde(skip)]
+    pub audio_backups: Vec<String>,
     pub referer: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_init_range: Option<PlaybackByteRange>,

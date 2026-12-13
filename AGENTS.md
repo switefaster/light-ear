@@ -76,7 +76,7 @@ Keep their real libp2p transports and run the full suite with both decoder confi
   update survives a failed install and offline restarts of that version. Keep offline
   LAN startup available when the updater is unreachable and no update is known.
 - Local audio uses `src/local_audio.rs` for signed manifests, import, proofs, and temporary storage. `src/media_transfer.rs` serves verified 64 KiB pieces over reciprocal room-tree links. Keep native file paths local. Share the helper transit allowance with gossipsub and charge actual payload on the connection that carried it.
-- Bilibili HTTP 412 can switch a listener to signed, timestamped slices of already-decoded room audio. `src/buffered_audio.rs` defines the transfer format and `src/player/room_audio.rs` reads and serves the playback window. Serving a request must never seek the donor or trigger an upstream download. Keep room membership, track identity and signatures checked before admitting peer audio.
+- Bilibili backups are local to one resolved rendition. Keep retries bounded and verify byte ranges and total length across CDN changes. HTTP 412 or exhausted opening range requests can switch a listener to signed, timestamped slices of already-decoded room audio before decoding begins. `src/buffered_audio.rs` defines the transfer format and `src/player/room_audio.rs` reads and serves the playback window. Serving a request must never seek the donor or trigger an upstream download. Keep room membership, track identity and signatures checked before admitting peer audio.
 - Probe local file contents before choosing the descriptor format and seek index.
   The filename supplies the display title only. Bind each supported codec to its container.
 - For MP3 preparation, start at the signed audio-frame cue and overlap at most four required pieces in the decoded readiness window. A delayed pre-seek playback snapshot must preserve the follower's active decoder and its operation ID.
@@ -288,6 +288,7 @@ Keep their real libp2p transports and run the full suite with both decoder confi
 - Peer display names are UI aliases learned from name claims and chat/history
   records. Queue requester and playback leader labels should use those aliases
   when available, but peer id remains the unique identity.
+- Live desktop feedback uses controlled Rust events before journal coalescing. Keep playback failure dividers local to the current room, outside shared chat records and synchronization.
 - Desktop events originate in Rust as `diagnostics::Event`. Log controlled messages,
   safe room and track labels, numeric diagnostics and short correlation references.
   Keep raw errors, paths, addresses, credentials, chat and room protocol payloads out

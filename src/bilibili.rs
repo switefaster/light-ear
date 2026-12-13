@@ -120,29 +120,26 @@ struct BilibiliSegmentBase {
 struct MediaCandidate {
     progressive: bool,
     url: String,
+    backups: Vec<String>,
     init_range: Option<PlaybackByteRange>,
     index_range: Option<PlaybackByteRange>,
 }
 
-impl BilibiliAudio {
-    fn base_url(&self) -> Option<&str> {
-        [
-            self.base_url_camel.as_deref(),
-            self.base_url_snake.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        .find(|url| !url.trim().is_empty())
-        .or_else(|| {
-            self.backup_url_camel
-                .iter()
-                .chain(&self.backup_url_snake)
-                .flatten()
-                .find(|url| !url.trim().is_empty())
-                .map(String::as_str)
-        })
+fn rendition_urls(urls: impl IntoIterator<Item = String>) -> Option<(String, Vec<String>)> {
+    let mut unique = Vec::new();
+    for url in urls {
+        if !url.trim().is_empty() && !unique.contains(&url) {
+            unique.push(url);
+            if unique.len() == 3 {
+                break;
+            }
+        }
     }
+    let mut urls = unique.into_iter();
+    Some((urls.next()?, urls.collect()))
+}
 
+impl BilibiliAudio {
     fn segment_base(&self) -> Option<&BilibiliSegmentBase> {
         self.segment_base_camel
             .as_ref()
@@ -211,19 +208,6 @@ fn aac_codec_priority(codec: &str) -> Option<u8> {
         "mp4a.40.5" => Some(2),
         "mp4a.40.29" => Some(1),
         _ => None,
-    }
-}
-
-impl BilibiliDurl {
-    fn candidate_urls(self) -> Vec<String> {
-        let mut urls = Vec::new();
-        if !self.url.is_empty() {
-            urls.push(self.url);
-        }
-        if let Some(backup_urls) = self.backup_url {
-            urls.extend(backup_urls.into_iter().filter(|url| !url.is_empty()));
-        }
-        urls
     }
 }
 
@@ -369,6 +353,7 @@ pub(crate) async fn resolve_track_from_view(
         part: part_index + 1,
         duration_ms: page.duration.saturating_mul(1000),
         audio_url: media.url,
+        audio_backups: media.backups,
         referer,
         media_init_range: media.init_range,
         media_index_range: media.index_range,
@@ -474,12 +459,21 @@ fn media_candidates(player: BilibiliPlayerInfo) -> Result<Vec<MediaCandidate>> {
         let mut candidates = audio
             .into_iter()
             .filter_map(|audio| {
-                let base_url = audio.base_url()?;
+                let (url, backups) = rendition_urls(
+                    audio
+                        .base_url_camel
+                        .iter()
+                        .chain(&audio.base_url_snake)
+                        .chain(audio.backup_url_camel.iter().flatten())
+                        .chain(audio.backup_url_snake.iter().flatten())
+                        .cloned(),
+                )?;
                 Some((
                     audio.quality_key()?,
                     MediaCandidate {
                         progressive: false,
-                        url: base_url.to_string(),
+                        url,
+                        backups,
                         init_range: audio
                             .segment_base()
                             .and_then(BilibiliSegmentBase::initialization_range),
@@ -503,19 +497,18 @@ fn media_candidates(player: BilibiliPlayerInfo) -> Result<Vec<MediaCandidate>> {
         if durls.len() > 1 {
             bail!("segmented bilibili durl streams are not supported yet");
         }
-        let mut candidates = durls
-            .into_iter()
-            .flat_map(BilibiliDurl::candidate_urls)
-            .filter(|url| !url.is_empty())
-            .map(|url| MediaCandidate {
+        if let Some(durl) = durls.into_iter().next()
+            && let Some((url, backups)) = rendition_urls(
+                std::iter::once(durl.url).chain(durl.backup_url.into_iter().flatten()),
+            )
+        {
+            return Ok(vec![MediaCandidate {
                 progressive: true,
                 url,
+                backups,
                 init_range: None,
                 index_range: None,
-            })
-            .collect::<Vec<_>>();
-        if !candidates.is_empty() {
-            return Ok(std::mem::take(&mut candidates));
+            }]);
         }
     }
 
@@ -1384,6 +1377,19 @@ mod tests {
                 .url,
             "https://example.test/backup.mp4"
         );
+    }
+
+    #[test]
+    fn fallback_urls_are_unique_and_belong_to_one_rendition() {
+        let player = serde_json::from_value(serde_json::json!({"dash":{"audio":[
+            {"id":30280,"codecs":"mp4a.40.2","baseUrl":"a","base_url":"a",
+             "backupUrl":["","b"],"backup_url":["b","c"]},
+            {"id":30216,"codecs":"mp4a.40.2","baseUrl":"different"}
+        ]}}))
+        .unwrap();
+        let media = select_media(player).unwrap();
+        assert_eq!(media.url, "a");
+        assert_eq!(media.backups, ["b", "c"]);
     }
 
     #[tokio::test]

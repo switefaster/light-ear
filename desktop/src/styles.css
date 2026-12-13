@@ -1160,32 +1160,82 @@ h2 {
 .queue-drawer :focus-visible, .settings-dialog :focus-visible { outline: 2px solid var(--green-dark); outline-offset: 2px; }
 .queue-index { color: var(--green-dark); text-align: center; font: 13px var(--mono); }
 .queue-track { display: grid; gap: 3px; min-width: 0; }
-.queue-track strong, .queue-track span, .queue-track small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.queue-track > span, .queue-track small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .queue-track strong { font-size: 15px; }
-.queue-track span, .queue-track small { color: var(--muted); font: 11px var(--mono); }
+.queue-track > span, .queue-track small { color: var(--muted); font: 11px var(--mono); }
 .queue-move-actions { display: flex; }
 .queue-move-actions .icon-button, .queue-card > .icon-button { width: 26px; height: 30px; min-height: 30px; }
 .queue-drawer .queue-empty { min-height: 100px; margin: 12px 20px; align-content: center; align-self: start; gap: 7px; background: transparent; }
 
-.track-title {
+.rolling-title, .rolling-title > span {
+  display: block;
+  min-width: 0;
   overflow: hidden;
   white-space: nowrap;
-}
-
-.track-title span {
-  display: inline-block;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  vertical-align: bottom;
-}
-
-.track-title.scrolling span {
-  max-width: 100%;
-  overflow: hidden;
   text-overflow: ellipsis;
 }
 
+@media (prefers-reduced-motion: no-preference) {
+  .rolling-title.overflows:is(:hover, :focus-visible) > span {
+    width: max-content;
+    animation: reveal-title var(--roll-time) linear 350ms infinite alternate;
+  }
+}
+
+@keyframes reveal-title {
+  0%, 8% { transform: translateX(0); }
+  92%, 100% { transform: translateX(var(--travel)); }
+}
+
+.playback-notice {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 0;
+  color: #a13226;
+  font-size: 13px;
+  line-height: 1.5;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+.playback-notice::before, .playback-notice::after {
+  content: "";
+  flex: 1 0 24px;
+  height: 1px;
+  background: currentColor;
+  opacity: .4;
+}
+.playback-notice time { font: 11px var(--mono); margin-right: 6px; }
+.toast-stack {
+  position: fixed;
+  z-index: 100;
+  top: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: grid;
+  gap: 8px;
+  width: min(420px, calc(100vw - 32px));
+  pointer-events: none;
+}
+.toast {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  background: #fffaf0;
+  color: #a13226;
+  border: 1px solid var(--line);
+  border-left: 4px solid currentColor;
+  border-radius: 7px;
+  box-shadow: 0 5px 20px #211a1333;
+  font-size: 14px;
+  line-height: 1.4;
+  pointer-events: auto;
+}
+.toast.success { color: var(--green-dark); }
+.toast > svg { flex: none; }
+.toast span { flex: 1; overflow-wrap: anywhere; }
+.toast button { display: grid; padding: 5px; background: transparent; color: inherit; cursor: pointer; }
 .modal-scrim {
   z-index: 50;
   display: grid;

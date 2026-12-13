@@ -204,6 +204,7 @@ mod tests {
             source_kind: "bilibili".into(),
             duration_ms: 180_123,
             audio_url: String::new(),
+            audio_backups: Vec::new(),
             referer: String::new(),
             media_init_range: None,
             media_index_range: None,
@@ -259,6 +260,40 @@ mod tests {
         assert_eq!(audio::slice_ms(180_000, 180_123), 123);
         source.0.cancel();
         assert!(source.read(&d, 61_250, &donor).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exhausted_opening_range_requests_use_signed_room_audio() {
+        let song = track();
+        let d = audio::request("music", &song, &identity::Keypair::generate_ed25519()).unwrap();
+        let (tx, mut needs) = mpsc::channel(8);
+        let mut player = AudioPlayer::test_mixer();
+        player.pieces = Some(Client {
+            tx,
+            wake: Default::default(),
+        });
+        let failure = anyhow::Error::new(media_cache::MediaRangeError::UnsupportedRange {
+            range: "bytes=0-0".into(),
+        })
+        .context("failed to probe media range");
+        player
+            .prepare_resolved_stream(
+                &reqwest::Client::new(),
+                Some("start".into()),
+                "session".into(),
+                song,
+                0,
+                Some(d.clone()),
+                async { Err(failure) },
+            )
+            .unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(5), needs.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.index, 0);
+        assert_eq!(request.descriptor.info.root, d.info.root);
+        player.stop();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

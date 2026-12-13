@@ -4,6 +4,7 @@ import {
   ArrowDown,
   ArrowLeft,
   ArrowUp,
+  CircleAlert,
   ChevronDown,
   Check,
   GripVertical,
@@ -57,6 +58,8 @@ const initialRoom = {
   active: null,
   rooms: {},
   messages: [],
+  playbackNotices: [],
+  toasts: [],
   statuses: [],
   playback: null,
   playbackCache: null,
@@ -173,7 +176,10 @@ function App() {
 
     listen("backend-event", ({ payload }) => {
       if (!mounted) return;
-      setRoom((current) => applyBackendEvent(current, payload));
+      const event = payload.type === "log"
+        ? { ...payload, id: crypto.randomUUID(), at: Date.now() * 1000 }
+        : payload;
+      setRoom((current) => applyBackendEvent(current, event));
     }).then((unlisten) => {
       cleanupEvent = unlisten;
     });
@@ -377,6 +383,11 @@ function App() {
           <StatusLog invoke={invoke} listen={listen} />
         </SettingsDialog>
       )}
+      <div className="toast-stack">
+        {room.toasts.map(toast => (
+          <Toast key={toast.id} toast={toast} setRoom={setRoom} />
+        ))}
+      </div>
     </>
   );
 }
@@ -591,7 +602,7 @@ function RoomConsole({ room, setRoom, callCommand, onOpenSettings, onOpenPeers, 
             <span className="count-chip">{room.messages.length}</span>
           </div>
 
-          <MessageList messages={room.messages} />
+          <MessageList messages={room.messages} notices={room.playbackNotices} />
 
           <form className="composer" onSubmit={sendChat}>
             <textarea
@@ -784,6 +795,28 @@ function RoomNavBar({
   );
 }
 
+function RollingTitle({ as: Tag, children }) {
+  const viewport = useRef(null);
+  useEffect(() => {
+    const node = viewport.current;
+    const text = node.firstElementChild;
+    function measure() {
+      const overflow = Math.max(0, text.scrollWidth - node.clientWidth);
+      node.classList.toggle("overflows", overflow > 0);
+      node.style.setProperty("--travel", `-${overflow}px`);
+      node.style.setProperty("--roll-time", `${Math.max(2, overflow / 40)}s`);
+      node.tabIndex = overflow ? 0 : -1;
+    }
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    observer.observe(text);
+    measure();
+    return () => observer.disconnect();
+  }, [children]);
+
+  return <Tag ref={viewport} className="rolling-title" title={children}><span>{children}</span></Tag>;
+}
+
 function PlayerDock({
   media,
   playback,
@@ -813,9 +846,7 @@ function PlayerDock({
     <section className="player-dock" aria-label="Playback controls">
       <div className="player-track">
         <p className="overline">{preparing ? "Preparing" : "Now Playing"}</p>
-        <h2 className={title && title.length > 28 ? "track-title scrolling" : "track-title"}>
-          <span>{title || "Idle"}</span>
-        </h2>
+        <RollingTitle as="h2">{title || "Idle"}</RollingTitle>
         <div className="playback-details">
           <span className={`pill ${playback?.playing ? "playing" : playback ? "paused" : "neutral"}`}>
             {preparing ? "buffering" : playback ? (playback.playing ? "playing" : "paused") : "standing by"}
@@ -1029,7 +1060,7 @@ function QueueDrawer({ open, room, items, localPeerId, callCommand, onClose, onR
         onKeyDown={event => {
           if (event.key === "Escape") { event.preventDefault(); onClose(); }
           if (event.key !== "Tab") return;
-          const controls = event.currentTarget.querySelectorAll("button:not(:disabled), input:not(:disabled), select:not(:disabled)");
+          const controls = event.currentTarget.querySelectorAll("button:not(:disabled), input:not(:disabled), select:not(:disabled), [tabindex='0']");
           const first = controls[0], last = controls[controls.length - 1];
           if (event.shiftKey && event.target === first) { event.preventDefault(); last.focus(); }
           if (!event.shiftKey && event.target === last) { event.preventDefault(); first.focus(); }
@@ -1197,7 +1228,7 @@ function QueueList({ items, localPeerId, onRemove, onRequestMove, displayName })
           </button>
           <div className="queue-index">{index + 1}</div>
           <div className="queue-track">
-            <strong>{item.track.title}</strong>
+            <RollingTitle as="strong">{item.track.title}</RollingTitle>
             <span>
               {trackSourceLabel(item.track)} · {formatMs(item.track.duration_ms)}
             </span>
@@ -1376,17 +1407,49 @@ function IconButton({ label, danger = false, disabled = false, children, onClick
   );
 }
 
-function MessageList({ messages }) {
+function Toast({ toast, setRoom }) {
+  function dismiss() {
+    setRoom(current => ({ ...current, toasts: current.toasts.filter(item => item.id !== toast.id) }));
+  }
+  useEffect(() => {
+    const timer = setTimeout(dismiss, toast.success ? 3200 : 7500);
+    return () => clearTimeout(timer);
+  }, [toast]);
+  const Icon = toast.success ? Check : CircleAlert;
+  return (
+    <div className={`toast ${toast.success ? "success" : "error"}`} role={toast.success ? "status" : "alert"}>
+      <Icon size={18} aria-hidden="true" />
+      <span>{toast.text}</span>
+      <button type="button" aria-label="Dismiss notification" onClick={dismiss}><X size={15} /></button>
+    </div>
+  );
+}
+
+// The backend orders chat causally. Only the local dividers use wall-clock time.
+function withNotices(messages, notices) {
+  if (!notices.length) return messages;
+  const timeline = [];
+  let next = 0;
+  for (const message of messages) {
+    while (next < notices.length && notices[next].sent_at < normalizeMicros(message.sent_at)) {
+      timeline.push(notices[next++]);
+    }
+    timeline.push(message);
+  }
+  return timeline.concat(notices.slice(next));
+}
+
+function MessageList({ messages, notices }) {
   const viewportRef = useRef(null);
   const stickToBottomRef = useRef(true);
   const [showJump, setShowJump] = useState(false);
-  const rendered = useMemo(() => messages.map((record) => ({
+  const rendered = useMemo(() => withNotices(messages, notices).map((record) => ({
     ...record,
     time: new Date(normalizeMicros(record.sent_at) / 1000).toLocaleTimeString([], {
       hour: "2-digit",
       minute: "2-digit",
     }),
-  })), [messages]);
+  })), [messages, notices]);
 
   function scrollToLatest() {
     const node = viewportRef.current;
@@ -1409,7 +1472,7 @@ function MessageList({ messages }) {
     if (!stickToBottomRef.current) return;
     const frame = requestAnimationFrame(scrollToLatest);
     return () => cancelAnimationFrame(frame);
-  }, [rendered.length]);
+  }, [rendered.at(-1)?.id]);
 
   return (
     <div
@@ -1421,7 +1484,11 @@ function MessageList({ messages }) {
         {rendered.length === 0 ? (
           <div className="empty-state">no messages</div>
         ) : (
-          rendered.map((record) => (
+          rendered.map((record) => record.system ? (
+            <div key={record.id} className="playback-notice" role="alert">
+              <span><time>{record.time}</time> {record.text}</span>
+            </div>
+          ) : (
             <article className="message" key={record.id}>
               <header>
                 <strong>{record.author}</strong>
@@ -1479,8 +1546,33 @@ function StatusFeed({ statuses, compact = false, maxLines = 1, onOpenLog }) {
   return <div className={className}>{children}</div>;
 }
 
+const playbackFailures = new Set([
+  "playback.prepare_abandoned", "playback.remote_cancel", "playback.leader_expired",
+  "playback.listener_failed", "playback.leader_failed", "playback.sync_failed",
+]);
+
+function showFeedback(current, { payload, id, at }) {
+  const { code, message, details, level } = payload;
+  const text = details?.cause ? `${message} ${details.cause}.` : message;
+  if (playbackFailures.has(code) && current.active) {
+    const key = `playback-${details?.session || details?.operation || id}`;
+    const notice = { id: key, sent_at: at, system: true, text };
+    const earlier = current.playbackNotices.filter(item => item.id !== key);
+    return { ...current, playbackNotices: [...earlier, notice].slice(-60) };
+  }
+  const success = code === "queue.added";
+  if (success || code.startsWith("queue.") || code.endsWith("command_failed")
+      || ["vote.submit_failed", "vote.rejected", "playback.idle", "network.room_change_failed",
+          "network.chat_no_route", "network.chat_congested", "output.selection_failed"].includes(code)
+      || (level === "error" && code !== "playback.stream_failed")) {
+    return { ...current, toasts: [...current.toasts, { id, text, success }].slice(-3) };
+  }
+  return current;
+}
+
 function applyBackendEvent(current, event) {
   switch (event.type) {
+    case "log": return showFeedback(current, event);
     case "topology": return {...current, topology: event.payload};
     case "audio_import": {
       const audioImports={...current.audioImports};
@@ -1493,7 +1585,7 @@ function applyBackendEvent(current, event) {
     case "room_directory": {
       const {active, rooms} = event.payload;
       if (active === current.active) return {...current, rooms};
-      return {...current, active, rooms, networkMetrics: null, audioImports:{}, mediaMetrics:null, messages: [], peerNames: [], playback: null, playbackCache: null, playbackBuffer: null, queue: null, vote: null, peerCount: 0, hadPeers: false, peerDropAlert: false};
+      return {...current, active, rooms, networkMetrics: null, audioImports:{}, mediaMetrics:null, messages: [], playbackNotices: [], toasts: [], peerNames: [], playback: null, playbackCache: null, playbackBuffer: null, queue: null, vote: null, peerCount: 0, hadPeers: false, peerDropAlert: false};
     }
     case "peer_count": {
       const peerCount = Math.max(0, Number(event.payload) || 0);
@@ -1681,6 +1773,7 @@ function previewLog(code, message, diagnostic = false) {
   const record = { sequence: previewRecords.length + 1, launch_id: "preview", at: new Date().toISOString(),
     category: code.split(".")[0], level: "info", code, message, diagnostic };
   previewRecords.push(record);
+  if (code === "queue.added") emitPreview("backend-event", { type: "log", payload: record });
   emitPreview("desktop-log", record);
 }
 

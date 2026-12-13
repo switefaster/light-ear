@@ -671,7 +671,8 @@ impl AudioPlayer {
                 if download_fail_bytes.is_canceled() {
                     return;
                 }
-                if crate::bilibili::is_http_precondition_failed(&err)
+                let limited = crate::bilibili::is_http_precondition_failed(&err);
+                if (limited || err.downcast_ref::<media_cache::MediaRangeError>().is_some())
                     && let Some(source) = peer_input
                     && download_fail_bytes.use_peers_before_decode(source)
                 {
@@ -682,7 +683,11 @@ impl AudioPlayer {
                         &download_track.track_id,
                         crate::diagnostics::Event::warn(
                             "media.bilibili_blocked",
-                            "Bilibili access is limited after HTTP 412. Looking for buffered audio from room members.",
+                            if limited {
+                                "Bilibili access is limited after HTTP 412. Looking for buffered audio from room members."
+                            } else {
+                                "Bilibili audio could not be downloaded. Looking for buffered audio from room members."
+                            },
                         ),
                     );
                     return;
@@ -1371,6 +1376,30 @@ fn stream_fetch_range(start: u64, total_bytes: u64) -> Result<media_cache::ByteR
         .saturating_sub(1)
         .min(total_bytes.saturating_sub(1));
     media_cache::ByteRange::new(start, end)
+}
+
+fn next_media_attempt(
+    track: &mut PlaybackTrack,
+    error: &media_cache::MediaRangeError,
+    attempt: usize,
+) -> Option<Duration> {
+    use reqwest::StatusCode;
+    let status = error.status();
+    if !track.audio_backups.is_empty()
+        && attempt + 1 < MEDIA_RANGE_FETCH_ATTEMPTS
+        && status.is_none_or(|s| {
+            s.is_server_error()
+                || matches!(
+                    s,
+                    StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::GONE
+                )
+        })
+    {
+        // Stay on the working CDN for all subsequent byte ranges of this stream.
+        track.audio_url = track.audio_backups.remove(0);
+        return Some(transient_range_retry_delay(attempt));
+    }
+    media_range_retry_delay(error, attempt)
 }
 
 fn media_range_retry_delay(
@@ -2660,7 +2689,7 @@ fn decode_audio(audio: Arc<[u8]>) -> Result<DecodedAudio> {
 
 async fn download_streaming_bytes(
     client: reqwest::Client,
-    track: PlaybackTrack,
+    mut track: PlaybackTrack,
     position_ms: u64,
     playback_position: Arc<AtomicU64>,
     shared: SharedBytes,
@@ -2675,7 +2704,7 @@ async fn download_streaming_bytes(
     } else {
         let probe = probe_stream_range_with_retry(
             &client,
-            &track,
+            &mut track,
             &shared,
             &mut request_pacer,
             &event_tx,
@@ -2700,7 +2729,7 @@ async fn download_streaming_bytes(
     if opening_total.is_none() && should_full_fetch_missing_metadata(&metadata_ranges, total) {
         let bytes = fetch_full_media_with_retry(
             &client,
-            &track,
+            &mut track,
             total,
             &shared,
             &mut request_pacer,
@@ -2795,7 +2824,7 @@ async fn download_streaming_bytes(
         }
         let (bytes, _) = fetch_stream_range_with_retry(
             &client,
-            &track,
+            &mut track,
             range,
             &shared,
             &mut request_pacer,
@@ -2815,7 +2844,7 @@ async fn download_streaming_bytes(
 
 async fn fetch_full_media_with_retry(
     client: &reqwest::Client,
-    track: &PlaybackTrack,
+    track: &mut PlaybackTrack,
     total: u64,
     shared: &SharedBytes,
     request_pacer: &mut StreamRequestPacer,
@@ -2848,7 +2877,7 @@ async fn fetch_full_media_with_retry(
                 return Ok(result);
             }
             Err(err) => {
-                let Some(delay) = media_range_retry_delay(&err, attempt) else {
+                let Some(delay) = next_media_attempt(track, &err, attempt) else {
                     return Err(anyhow::Error::from(err)).context("failed to download full media");
                 };
                 send_media_retry_status(
@@ -2870,7 +2899,7 @@ async fn fetch_full_media_with_retry(
 
 async fn probe_stream_range_with_retry(
     client: &reqwest::Client,
-    track: &PlaybackTrack,
+    track: &mut PlaybackTrack,
     shared: &SharedBytes,
     request_pacer: &mut StreamRequestPacer,
     event_tx: &mpsc::UnboundedSender<AudioPlayerEvent>,
@@ -2902,7 +2931,7 @@ async fn probe_stream_range_with_retry(
                 return Ok(result);
             }
             Err(err) => {
-                let Some(delay) = media_range_retry_delay(&err, attempt) else {
+                let Some(delay) = next_media_attempt(track, &err, attempt) else {
                     return Err(anyhow::Error::from(err)).context("failed to probe media range");
                 };
                 send_media_retry_status(
@@ -2924,7 +2953,7 @@ async fn probe_stream_range_with_retry(
 
 async fn fetch_stream_range_with_retry(
     client: &reqwest::Client,
-    track: &PlaybackTrack,
+    track: &mut PlaybackTrack,
     range: media_cache::ByteRange,
     shared: &SharedBytes,
     request_pacer: &mut StreamRequestPacer,
@@ -2938,7 +2967,21 @@ async fn fetch_stream_range_with_retry(
             return Err(anyhow!("stream canceled"));
         }
 
-        match media_cache::fetch_range_bytes(client, track, range).await {
+        let result = media_cache::fetch_range_bytes(client, track, range)
+            .await
+            .and_then(|(bytes, probe)| {
+                if let (Some(expected), Some(actual)) = (shared.total_bytes(), probe.total_bytes)
+                    && expected != actual
+                {
+                    return Err(media_cache::MediaRangeError::UnexpectedLength {
+                        range: range.header_value(),
+                        expected,
+                        actual,
+                    });
+                }
+                Ok((bytes, probe))
+            });
+        match result {
             Ok(result) => {
                 if attempt > 0 {
                     send_download_event(
@@ -2957,7 +3000,7 @@ async fn fetch_stream_range_with_retry(
                 return Ok(result);
             }
             Err(err) => {
-                let Some(delay) = media_range_retry_delay(&err, attempt) else {
+                let Some(delay) = next_media_attempt(track, &err, attempt) else {
                     return Err(anyhow::Error::from(err)).with_context(|| {
                         format!(
                             "failed to read media range {} after {} attempt(s)",

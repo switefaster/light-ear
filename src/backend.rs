@@ -152,6 +152,7 @@ struct LocalMediaResolver {
     test_view_url: Option<String>,
     pieces: Option<crate::local_audio::Client>,
     room_identity: Option<(String, libp2p::identity::Keypair)>,
+    has_room_peers: bool,
     last_block: std::sync::Arc<tokio::sync::Mutex<Option<Instant>>>,
     bilibili_tracks: std::sync::Arc<std::sync::Mutex<HashMap<String, (Instant, PlaybackTrack)>>>,
 }
@@ -164,6 +165,7 @@ impl LocalMediaResolver {
             test_view_url: None,
             pieces: None,
             room_identity: None,
+            has_room_peers: false,
             last_block: Default::default(),
             bilibili_tracks: Default::default(),
         })
@@ -203,6 +205,7 @@ impl LocalMediaResolver {
         let fallback = self
             .room_identity
             .as_ref()
+            .filter(|_| self.has_room_peers)
             .and_then(|(room, key)| crate::buffered_audio::request(room, track, key));
         player.prepare_resolved_stream(
             client,
@@ -301,6 +304,7 @@ fn local_media_key(track: &PlaybackTrack) -> Option<String> {
 fn merge_local_media(shared: &PlaybackTrack, local: &PlaybackTrack) -> PlaybackTrack {
     let mut playable = shared.clone();
     playable.audio_url = local.audio_url.clone();
+    playable.audio_backups.clone_from(&local.audio_backups);
     playable.referer = local.referer.clone();
     playable.media_init_range = local.media_init_range;
     playable.media_index_range = local.media_index_range;
@@ -670,6 +674,7 @@ async fn run_network_with_output(
             }
             _ = overlay_tick.tick() => {
                 swarm.tick(&ui).await;
+                local_media.has_room_peers = swarm.member_count() > 1;
                 if let Some(old) = buffer_coordinator.active().cloned().filter(|op| {
                     op.state
                         .track
@@ -887,6 +892,7 @@ async fn run_network_with_output(
                     local_media = LocalMediaResolver {
                         pieces: Some(swarm.media.client.clone()),
                         room_identity: next.clone().map(|room| (room, swarm.signer())),
+                        has_room_peers: false,
                         bilibili_tracks: Default::default(),
                         #[cfg(test)]
                         test_view_url: None,
@@ -1496,6 +1502,7 @@ async fn run_network_with_output(
                                     Event::error(
                                         "playback.sync_failed",
                                         "Could not synchronize local playback with the room.")
+                                        .reference("session", &state.session_id)
                                         .cause(&err),
                                 ).await;
                             }
@@ -1690,23 +1697,17 @@ async fn run_network_with_output(
                         {
                             continue;
                         }
-                        failed_audio_sessions.insert(state.session_id.clone());
                         if state.leader_peer_id == local_peer_id.to_string() {
-                            send_status(
-                                &ui,
-                                Event::error(
-                                    "playback.local_failed",
-                                    "Playback failed on this device.")
-                                    .cause(&err),
-                            ).await;
-                            stop_current_playback(
+                            handle_local_leader_audio_failure(
                                 &mut music,
                                 &mut audio_player,
+                                &mut failed_audio_sessions,
                                 &mut swarm,
                                 &topic,
                                 &targets,
                                 local_peer_id,
-                                "local audio playback failed",
+                                &state,
+                                &err.to_string(),
                                 &ui,
                             )
                             .await?;
@@ -3829,6 +3830,7 @@ async fn apply_wire_message(
                                 "playback.sync_failed",
                                 "Could not synchronize local playback with the room.",
                             )
+                            .reference("session", &state.session_id)
                             .cause(&err),
                         )
                         .await;
@@ -3989,7 +3991,12 @@ async fn apply_wire_message(
             reason,
             ..
         } => {
-            if leader_peer_id != ctx.local_peer_id.to_string() {
+            if leader_peer_id != ctx.local_peer_id.to_string()
+                && ctx
+                    .music
+                    .playback_state()
+                    .is_some_and(|s| s.leader_peer_id == leader_peer_id)
+            {
                 apply_playback_cancel(&mut *ctx.audio_player, ctx.music, &session_id, &reason, ui)
                     .await;
             }
@@ -4377,19 +4384,26 @@ async fn apply_wire_message(
             }) {
                 return true;
             }
-            if ctx.buffer_coordinator.cancel(&operation_id).is_some() {
+            if let Some(operation) = ctx.buffer_coordinator.cancel(&operation_id) {
                 if let Some(player) = ctx.audio_player.as_mut() {
                     player.stop();
                 }
                 let _ = ui.send(UiEvent::PlaybackBuffer(None)).await;
                 send_status(
                     ui,
-                    Event::detail(
-                        "playback.remote_cancel",
-                        "The leader canceled this preparation.",
-                    )
+                    if reason.starts_with("superseded by ") {
+                        Event::detail(
+                            "playback.superseded",
+                            "Another playback action superseded this preparation.",
+                        )
+                    } else {
+                        preparation_failure_event(
+                            "playback.remote_cancel",
+                            &operation.state,
+                            &reason,
+                        )
+                    }
                     .reference("operation", &operation_id)
-                    .cause(&reason)
                     .recovers("playback.waiting"),
                 )
                 .await;
@@ -5648,7 +5662,7 @@ async fn handle_audio_player_events(
                             targets,
                             local_peer_id,
                             &state,
-                            "local audio stream failed",
+                            &error,
                             ui,
                         )
                         .await?;
@@ -6039,7 +6053,9 @@ async fn handle_local_leader_audio_failure(
         player.stop();
     }
 
-    if let Some(cancel) = music.take_local_pending_cancel(local_peer_id, reason) {
+    if let Some(cancel) =
+        music.take_local_pending_cancel(local_peer_id, "local audio stream failed")
+    {
         publish_playback_cancel(
             swarm,
             topic,
@@ -6049,16 +6065,7 @@ async fn handle_local_leader_audio_failure(
             &cancel.reason,
         )?;
         let _ = ui.send(UiEvent::Playback(None)).await;
-        send_status(
-            ui,
-            Event::error(
-                "playback.leader_failed",
-                "The playback leader stopped the failed track.",
-            )
-            .reference("session", &state.session_id)
-            .cause(reason),
-        )
-        .await;
+        send_status(ui, leader_failure_event(state, reason)).await;
         return Ok(());
     }
 
@@ -6066,22 +6073,49 @@ async fn handle_local_leader_audio_failure(
         .playback_state()
         .is_some_and(|current| current.session_id == state.session_id)
     {
+        // Explain the stop to listeners without sending the raw decoder error.
+        // A missed cancellation must not block the authoritative idle state.
+        let _ = publish_playback_cancel(
+            swarm,
+            topic,
+            targets,
+            &state.session_id,
+            local_peer_id,
+            "local audio stream failed",
+        );
         let idle = music.stop_current_playback(local_peer_id, current_timestamp_micros());
         publish_playback_state(swarm, topic, targets, &idle)?;
         send_playback_view(ui, &idle).await;
     }
 
-    send_status(
-        ui,
-        Event::error(
-            "playback.leader_failed",
-            "The playback leader stopped the failed track.",
-        )
-        .reference("session", &state.session_id)
-        .cause(reason),
-    )
-    .await;
+    send_status(ui, leader_failure_event(state, reason)).await;
     Ok(())
+}
+
+fn leader_failure_event(state: &PlaybackState, reason: &str) -> Event {
+    Event::error(
+        "playback.leader_failed",
+        format!(
+            "Playback failed for “{}”. The queue is advancing.",
+            safe_label(playback_state_title(state))
+        ),
+    )
+    .reference("session", &state.session_id)
+    .cause(reason)
+}
+
+fn preparation_failure_event(code: &'static str, state: &PlaybackState, reason: &str) -> Event {
+    let title = safe_label(playback_state_title(state));
+    let message = if reason.starts_with("buffer quorum impossible") {
+        format!("Skipped “{title}” because too few listeners could buffer it.")
+    } else if reason.starts_with("buffer timed out") {
+        format!("Skipped “{title}” because buffering timed out.")
+    } else {
+        format!("Skipped “{title}” because audio preparation failed.")
+    };
+    Event::error(code, message)
+        .reference("session", &state.session_id)
+        .cause(reason)
 }
 
 async fn handle_buffer_prepare_failure(
@@ -6120,6 +6154,14 @@ async fn handle_buffer_prepare_failure(
     };
 
     let is_leader = state.leader_peer_id == local_peer_id.to_string();
+    // Lower-level errors can contain signed URLs and local paths.
+    let public_reason = if reason.starts_with("buffer quorum impossible")
+        || reason.starts_with("buffer timed out")
+    {
+        reason.clone()
+    } else {
+        "audio preparation failed".to_string()
+    };
     if is_leader {
         if let Some(operation) = buffer.clear() {
             publish_playback_buffer_cancel(
@@ -6129,18 +6171,14 @@ async fn handle_buffer_prepare_failure(
                 &operation.operation_id,
                 &operation.state.session_id,
                 local_peer_id,
-                &reason,
+                &public_reason,
             )?;
             let _ = ui.send(UiEvent::PlaybackBuffer(None)).await;
             send_status(
                 ui,
-                Event::error(
-                    "playback.prepare_abandoned",
-                    "Preparation failed. The leader is advancing the queue.",
-                )
-                .reference("operation", &operation.operation_id)
-                .cause(&reason)
-                .recovers("playback.waiting"),
+                preparation_failure_event("playback.prepare_abandoned", &operation.state, &reason)
+                    .reference("operation", &operation.operation_id)
+                    .recovers("playback.waiting"),
             )
             .await;
             if matches!(operation.kind, PlaybackBufferOperationKind::Start) {
@@ -6171,7 +6209,7 @@ async fn handle_buffer_prepare_failure(
             &local_peer_id.to_string(),
             PlaybackBufferStatusKind::Failed,
             None,
-            Some(reason.clone()),
+            Some(public_reason.clone()),
             Instant::now(),
         );
         if let Some(status) = describe_buffer_publish_result(
@@ -6185,7 +6223,7 @@ async fn handle_buffer_prepare_failure(
                 local_peer_id,
                 PlaybackBufferStatusKind::Failed,
                 None,
-                Some(reason.clone()),
+                Some(public_reason),
             ),
         ) {
             send_status(ui, status).await;
@@ -7898,12 +7936,19 @@ async fn apply_playback_cancel(
     reason: &str,
     ui: &mpsc::Sender<UiEvent>,
 ) {
-    let matches_session = music
+    let Some(state) = music
         .playback_state()
-        .is_some_and(|state| state.session_id == session_id);
-    if !matches_session {
+        .filter(|state| state.session_id == session_id)
+    else {
         return;
-    }
+    };
+    let event = if reason == "local audio stream failed" {
+        leader_failure_event(state, reason)
+    } else {
+        Event::detail("playback.remote_stopped", "The leader canceled playback.")
+            .reference("session", session_id)
+            .cause(reason)
+    };
 
     if let Some(player) = audio_player.as_mut() {
         player.stop();
@@ -7922,13 +7967,7 @@ async fn apply_playback_cancel(
         )
         .await;
     }
-    send_status(
-        ui,
-        Event::detail("playback.remote_stopped", "The leader canceled playback.")
-            .reference("session", session_id)
-            .cause(reason),
-    )
-    .await;
+    send_status(ui, event).await;
 }
 
 fn sync_loaded_player_to_state(
@@ -8300,6 +8339,7 @@ mod tests {
             part: 1,
             duration_ms,
             audio_url: "https://example.test/audio.m4a".to_string(),
+            audio_backups: Vec::new(),
             referer: "https://www.bilibili.com/video/BV1A4411N7".to_string(),
             media_init_range: None,
             media_index_range: None,
@@ -8366,6 +8406,7 @@ mod tests {
         local.title = "local title".to_string();
         local.duration_ms = 240_000;
         local.audio_url = "https://local.example/audio.m4a".to_string();
+        local.audio_backups = vec!["https://backup.example/audio.m4a".into()];
         local.referer = "https://local.example/referer".to_string();
         local.media_init_range = Some(crate::core::PlaybackByteRange {
             start: 10,
@@ -8385,6 +8426,12 @@ mod tests {
         assert_eq!(playable.bvid, shared.bvid);
         assert_eq!(playable.part, shared.part);
         assert_eq!(playable.audio_url, local.audio_url);
+        assert_eq!(playable.audio_backups, local.audio_backups);
+        assert!(
+            !serde_json::to_string(&playable)
+                .unwrap()
+                .contains("backup.example")
+        );
         assert_eq!(playable.referer, local.referer);
         assert_eq!(playable.media_init_range, local.media_init_range);
         assert_eq!(playable.media_index_range, local.media_index_range);
@@ -8409,6 +8456,30 @@ mod tests {
             anchor_time_micros,
             rate: 1.0,
         }
+    }
+
+    #[test]
+    fn failure_notice_identifies_track_and_cause_without_exposing_the_request() {
+        let state = playback_state(peer_id(), true, 0, 0, 60_000);
+        let failed = preparation_failure_event(
+            "playback.prepare_abandoned",
+            &state,
+            "media range request failed with HTTP 403 https://cdn.example/private",
+        );
+        assert!(failed.message.contains("track"));
+        assert_eq!(failed.details["cause"], "Access refused by media service");
+        assert!(
+            !serde_json::to_string(&failed)
+                .unwrap()
+                .contains("cdn.example")
+        );
+        let remote = preparation_failure_event(
+            "playback.remote_cancel",
+            &state,
+            "buffer quorum impossible (1 ready, 3 failed, 3 required)",
+        );
+        assert!(remote.message.contains("too few listeners"));
+        assert_eq!(failed.details["session"], remote.details["session"]);
     }
 
     struct TestBackend {
@@ -9034,6 +9105,8 @@ mod tests {
         let data = std::fs::read(crate::local_audio::tests::wav(120).path()).unwrap();
         let blocks = Arc::new(AtomicU64::new(0));
         let count = blocks.clone();
+        let failed_probes = Arc::new(AtomicU64::new(0));
+        let probes = failed_probes.clone();
         let server_task = tokio::spawn(async move {
             while let Ok((mut socket, _)) = server.accept().await {
                 let mut lines = tokio::io::BufReader::new(&mut socket).lines();
@@ -9057,6 +9130,9 @@ mod tests {
                 if path.starts_with("GET /view?") {
                     count.fetch_add(1, Ordering::Relaxed);
                     socket.write_all(b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                } else if path.starts_with("GET /primary ") {
+                    probes.fetch_add(1, Ordering::Relaxed);
+                    socket.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
                 } else {
                     assert!(path.starts_with("GET /audio "));
                     let (status, start, end) = range
@@ -9090,7 +9166,8 @@ mod tests {
             .unwrap();
         let mut song = track("bilibili:BV1Aa411N7ab:1:123", 120_000);
         song.bvid = "BV1Aa411N7ab".into();
-        song.audio_url = format!("http://{address}/audio");
+        song.audio_url = format!("http://{address}/primary");
+        song.audio_backups = vec![format!("http://{address}/audio")];
         donor
             .commands
             .send(NetworkCommand::EnqueueTestTrack(song))
@@ -9146,6 +9223,7 @@ mod tests {
                 && view.buffered_from_ms == seek && view.buffered_until_ms >= seek + media_cache::READY_WINDOW_MS).then_some(())
         }).await;
         assert_eq!(blocks.load(Ordering::Relaxed), 1);
+        assert_eq!(failed_probes.load(Ordering::Relaxed), 1);
         donor.abort();
         listener.abort();
         server_task.abort();

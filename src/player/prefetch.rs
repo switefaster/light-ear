@@ -146,6 +146,7 @@ mod tests {
                 source_kind: "bilibili".into(),
                 duration_ms: 60_000,
                 audio_url: String::new(),
+                audio_backups: Vec::new(),
                 referer: String::new(),
                 media_init_range: None,
                 media_index_range: None,

@@ -100,6 +100,7 @@ impl Descriptor {
             part: 0,
             duration_ms: self.info.duration_ms,
             audio_url: String::new(),
+            audio_backups: Vec::new(),
             referer: String::new(),
             media_init_range: None,
             media_index_range: None,

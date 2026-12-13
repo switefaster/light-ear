@@ -112,10 +112,26 @@ impl Event {
             ("reset", "Connection reset"),
             ("refused", "Connection refused"),
             ("no subscribers", "No room subscribers"),
+            ("http 403", "Access refused by media service"),
+            (
+                "http 412",
+                "Bilibili temporarily limited this device's requests",
+            ),
+            ("http 429", "Too many requests to the media service"),
+            (
+                "bilibili video info",
+                "Check the BV ID and video availability",
+            ),
+            (
+                "supported audio does not exist",
+                "No supported audio stream was found",
+            ),
+            (
+                "does not exist",
+                "The requested item or part does not exist",
+            ),
             ("range", "Media range request failed"),
             ("not found", "Resource unavailable"),
-            ("403", "Access refused by media service"),
-            ("412", "Bilibili temporarily limited this device's requests"),
             ("network", "Network unavailable"),
         ]
         .iter()

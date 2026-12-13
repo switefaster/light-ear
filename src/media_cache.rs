@@ -659,6 +659,7 @@ mod tests {
             part: 1,
             duration_ms: 120_000,
             audio_url: "https://example.test/audio.m4s?token=secret".to_string(),
+            audio_backups: Vec::new(),
             referer: "https://www.bilibili.com/video/BV196Ex61ES1".to_string(),
             media_init_range: None,
             media_index_range: None,

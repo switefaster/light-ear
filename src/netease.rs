@@ -165,6 +165,7 @@ impl SongDetail {
             part: 0,
             duration_ms: song.duration,
             audio_url: media_url(id),
+            audio_backups: Vec::new(),
             referer: HOME.into(),
             media_init_range: None,
             media_index_range: None,
