@@ -77,8 +77,11 @@ Keep their real libp2p transports and run the full suite with both decoder confi
   display name and relay addresses on the device, including an empty relay list.
   Keep routine status messages in Settings while a room is open.
 
-- Packaged desktop clients check for an update before starting the swarm. A confirmed
-  update survives a failed install and offline restarts of that version. Keep offline
+- Packaged desktop clients check for an update before starting the swarm.
+  The AppStream endpoint in `src-tauri/tauri.conf.json` serves the GitHub
+  release manifest with delegated download URLs. Tauri verifies each download
+  with the existing public key. A confirmed update survives a failed install
+  and offline restarts of that version. Keep offline
   LAN startup available when the updater is unreachable and no update is known.
 - Local audio uses `src/local_audio.rs` for signed manifests, import, proofs, and temporary storage. `src/media_transfer.rs` serves verified 64 KiB pieces over reciprocal room-tree links. Keep native file paths local. Share the helper transit allowance with gossipsub and charge actual payload on the connection that carried it.
 - Bilibili backups are local to one resolved rendition. Keep retries bounded and verify byte ranges and total length across CDN changes. A failed lookup, opening download or initial decode can switch once to signed slices of already-decoded room audio before readiness. Retire both opening workers and discard partial PCM on a decoder switch. Preserve the operation ID and deadline. `src/buffered_audio.rs` defines the transfer format and `src/player/room_audio.rs` reads and serves the playback window. Serving a request must never seek the donor or trigger an upstream download. Keep room membership, track identity and signatures checked before admitting peer audio.

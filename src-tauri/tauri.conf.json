@@ -52,7 +52,7 @@
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDdBMTkzMzMzNzJGQzhEQTUKUldTbGpmeHlNek1aZXAzSFkzc0p1WVhDbm1TbGhSWllpclo4NURFeExReElkYkFZT0FBNHhXWlgK",
       "endpoints": [
-        "https://github.com/switefaster/light-ear/releases/latest/download/latest.json"
+        "https://appstream.d-world.win/tauri/light-ear/latest.json?"
       ],
       "windows": {
         "installMode": "passive"
