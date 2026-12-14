@@ -31,12 +31,18 @@ export function buildTopology(snapshot, peers, localId, activeRoom) {
   }
   for (const neighbors of adjacency.values()) neighbors.sort();
 
-  // Breadth-first columns expose hop distance. Disconnected components get
-  // separate bands, so a retained directory entry never implies connectivity.
-  const placed = new Set();
+  // Infrastructure has a separate column, including offline reservations.
+  // Only peer links count towards the room graph's hop distances.
+  const ids = [...nodes.keys()].sort();
+  const relays = ids.filter(id => nodes.get(id).infrastructure);
+  const placed = new Set(relays);
+  const rowHeight = 80;
+  const localGap = 240; // Room for a rate label on each link to this client.
+  const localX = 80 + (relays.length ? localGap : 0);
+  const peerX = localX + localGap;
   let width = 0;
   let height = 0;
-  for (const root of [localId, ...[...nodes.keys()].sort()]) {
+  for (const root of [localId, ...ids]) {
     if (placed.has(root)) continue;
     placed.add(root);
     let level = [root];
@@ -53,16 +59,51 @@ export function buildTopology(snapshot, peers, localId, activeRoom) {
       }
       level = next;
     }
-    const band = Math.max(...columns.map(column => column.length)) * 62;
-    columns.forEach((column, depth) => column.forEach((id, row) => {
-      Object.assign(nodes.get(id), {
-        x: 80 + depth * 150,
-        y: height + band / 2 + (row - (column.length - 1) / 2) * 62 - 6,
-        reachable: root === localId,
-      });
-    }));
+    const local = root === localId;
+    const band = Math.max(local ? relays.length : 0, ...columns.map(column => column.length)) * rowHeight;
+    function place(column, x) {
+      column.forEach((id, row) => Object.assign(nodes.get(id), {
+        x,
+        y: height + band / 2 + (row - (column.length - 1) / 2) * rowHeight - 8,
+        reachable: local && (!nodes.get(id).infrastructure || adjacency.get(id).includes(localId)),
+      }));
+      width = Math.max(width, x + 80);
+    }
+    if (local && relays.length) place(relays, 80);
+    // Keep disconnected peer components in separate bands on the peer side.
+    columns.forEach((column, depth) => {
+      const peerColumn = local ? depth - 1 : depth;
+      place(column, peerColumn < 0 ? localX : peerX + peerColumn * 160);
+    });
     height += band + 20;
-    width = Math.max(width, 160 + (columns.length - 1) * 150);
   }
   return { nodes, links, adjacency, width, height: height - 20 };
+}
+
+export function linkTraffic(link, nodes, localId, rates) {
+  const neighbor = link.source === localId ? link.target : link.target === localId ? link.source : null;
+  const live = rates.get(neighbor);
+  if (!live) return null;
+  const a = nodes.get(localId), b = nodes.get(neighbor);
+  return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, rates: live };
+}
+
+// Relay totals already include their tunnels. A peer's logical routes
+// are independent of that first-hop total.
+export function localRates(traffic) {
+  const rates = new Map();
+  for (const route of traffic?.peers ?? []) {
+    const sum = rates.get(route.peer) ?? {rx: 0, tx: 0, audio_rx: 0, audio_tx: 0};
+    for (const key of Object.keys(sum)) sum[key] += route.rates[key];
+    rates.set(route.peer, sum);
+  }
+  for (const relay of traffic?.relays ?? []) rates.set(relay.peer, relay.rates);
+  return rates;
+}
+
+export function bitRate(bytes) {
+  const bits = bytes * 8;
+  if (bits >= 1e6) return Number((bits / 1e6).toFixed(2)) + " Mbps";
+  if (bits >= 1000) return Number((bits / 1000).toFixed(1)) + " Kbps";
+  return bits + " bps";
 }

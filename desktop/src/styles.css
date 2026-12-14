@@ -1434,7 +1434,8 @@ h2 {
 
 
 .topology-dialog {
-  width: min(840px, calc(100% - 24px));
+  width: min(940px, calc(100% - 24px));
+  overflow: auto;
   max-height: calc(100dvh - 24px);
   margin: auto;
   gap: 12px;
@@ -1482,6 +1483,35 @@ h2 {
 .node-target { fill: transparent; }
 .node-ring { stroke: #e3efdf; fill: none; stroke-width: 1; }
 .topology-node text { font: 11px var(--mono); fill: #f3f3e8; paint-order: stroke; stroke: #17211d; stroke-width: 4px; }
+.link-rates rect { fill: #17211d; stroke: #42584c; }
+.link-rates text { font: 11px var(--mono); fill: #88e0be; }
+.link-rates text + text { fill: #e4e9da; }
+.topology-traffic { min-width: 0; }
+.topology-traffic summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: fit-content;
+  min-height: 26px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  color: var(--green-dark);
+}
+.topology-traffic summary::-webkit-details-marker { display: none; }
+.topology-traffic[open] summary { margin-bottom: 6px; }
+.topology-traffic[open] summary svg { transform: rotate(90deg); }
+.topology-traffic p { margin: 0 0 5px; color: var(--muted); font-size: 12px; }
+.traffic-scroll { grid-column: 1 / -1; min-width: 0; max-height: 200px; overflow: auto; }
+.traffic-table { width: 100%; border-collapse: collapse; font: 11px var(--mono); text-align: right; white-space: nowrap; }
+.traffic-table caption { text-align: left; color: var(--ink); padding: 4px 0; font-weight: bold; }
+.traffic-table th, .traffic-table td { padding: 5px 6px; border-bottom: 1px solid var(--line); }
+.traffic-table th:first-child { text-align: left; padding-left: 0; white-space: normal; overflow-wrap: anywhere; min-width: 110px; }
+.traffic-table thead th { position: sticky; top: 0; background: var(--panel); color: var(--muted); }
+.traffic-table small { display: block; font-size: 10px; color: var(--muted); user-select: all; }
+.traffic-table .idle { color: var(--muted); }
+.traffic-table [data-status="Active"] { color: var(--green-dark); font-weight: bold; }
+.traffic-table [data-status="Congested"] { color: #b34528; font-weight: bold; }
 .topology-key { flex-wrap: wrap; gap: 16px; font: 11px var(--mono); color: var(--muted); }
 .topology-key span { display: inline-flex; align-items: center; gap: 6px; }
 .key-direct::before, .key-circuit::before { content: ""; width: 20px; border-top: 2px solid var(--green-dark); }

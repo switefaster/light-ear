@@ -201,6 +201,16 @@ Capture on failure:
 - Last direct promotion status lines.
 - Whether the failed peer still appears in the relay dashboard.
 
+## Three relays and local traffic
+
+1. Configure three distinct relays with similar RTT and different bandwidth limits, for example 3, 12 and 200 Mbps. Use relay-only clients. Open **Topology** on a sender and a listener. Check that relays appear left of **You** and peers appear to the right. Expand **Relay details**, initially collapsed, to match the endpoints to their short log references.
+2. Share a long local audio file with several listeners. Compare the rates on local links with the table and its audio columns. Select a relay to see its peer breakdown. Select a peer to see its routes. Remote-only edges should have no traffic readouts. Switch trees to verify that hidden links have no labels.
+3. Constrain the busiest relay and maintain demand. Look for `network.relay_trial` in diagnostics. Verify that real pieces cross the candidate before `network.relay_switched`. The original circuit stays available for at least ten seconds. If the candidate fails, check that playback continues on the original.
+4. Zoom and pan while rates refresh. Stop transfers and check that audio rates reach zero after three samples. Small control traffic can continue. Disconnect a relay and verify its circuits disappear and its reservation retries.
+5. Compare trends with the VPS panel. Relay totals already include the circuits through that relay. Each desktop measures only its own streams and the VPS sees all clients plus transport overhead.
+
+Run `cargo test --lib --locked three_relays_move_verified_pieces_off_a_congested_circuit` to reproduce a constrained first circuit using loopback TCP.
+
 ## UI Regression Checks
 
 - Chinese IME composition does not submit partial text when pressing Enter.

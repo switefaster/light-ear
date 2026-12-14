@@ -1,16 +1,53 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Maximize, Minus, Plus, X } from "lucide-react";
-import { buildTopology } from "./topology.js";
+import { ChevronRight, Maximize, Minus, Plus, X } from "lucide-react";
+import { bitRate, buildTopology, linkTraffic, localRates } from "./topology.js";
 
 function routeName(link) {
   if (link.direct && link.circuit) return "Direct + circuit";
   return link.direct ? "Direct" : "Circuit";
 }
 
-function linkTitle(link) {
+function LinkRates({ traffic, title }) {
+  const { x, y, rates } = traffic;
+  return <g className="link-rates" transform={`translate(${x} ${y})`}>
+    <title>{title}</title>
+    <rect x="-46" y="-17" width="92" height="34" rx="5" />
+    <text y="-3" textAnchor="middle">↓ {bitRate(rates.rx)}</text>
+    <text y="11" textAnchor="middle">↑ {bitRate(rates.tx)}</text>
+  </g>;
+}
+
+function linkTitle(link, rates) {
   const trees = ["Tree 1", "Tree 2"].filter((_, i) => link.lanes & (1 << i));
   return [routeName(link), ...trees, link.rtt_ms != null && link.rtt_ms + " ms RTT",
-    link.media_bytes > 0 && `Local audio ${link.media_bytes.toLocaleString()} B · Relay ${link.media_relay_bytes.toLocaleString()} B`, link.degraded && "Degraded"].filter(Boolean).join(" · ");
+    rates && "↓" + bitRate(rates.rx) + " ↑" + bitRate(rates.tx),
+    rates && "Audio ↓" + bitRate(rates.audio_rx) + " ↑" + bitRate(rates.audio_tx),
+    link.degraded && "Degraded"].filter(Boolean).join(" · ");
+}
+
+function RateCells({ rates }) {
+  return <>{["rx", "tx", "audio_rx", "audio_tx"].map(key =>
+    <td key={key} className={rates[key] === 0 ? "idle" : ""}>{bitRate(rates[key])}</td>)}</>;
+}
+
+function TrafficTable({ rows, label, relays = false }) {
+  if (!rows.length) return null;
+  return <div className="traffic-scroll">
+    <table className="traffic-table">
+      <caption>{label}</caption>
+      <thead><tr><th>{relays ? "Relay" : "Route"}</th>
+        <th>Down ↓</th><th>Up ↑</th><th>Audio ↓</th><th>Audio ↑</th>
+        {relays && <><th>RTT</th><th>Circuits</th><th>Status</th></>}
+      </tr></thead>
+      <tbody>{rows.map(row => <tr key={row.peer + "/" + (row.relay ?? "")}>
+        <th scope="row">{relays ? <><span title={row.endpoint}>{row.endpoint}</span>
+          <small>{row.reference}</small></> : row.label}</th>
+        <RateCells rates={row.rates} />
+        {relays && <><td>{row.rtt_ms == null ? "—" : row.rtt_ms + " ms"}</td><td>{row.circuits}</td>
+          <td data-status={row.status}>{row.status}</td></>}
+      </tr>)}</tbody>
+    </table>
+  </div>;
 }
 
 function zoomAt(frame, factor, dx = 0, dy = 0) {
@@ -34,6 +71,15 @@ export default function TopologyDialog({ room, displayName, onClose }) {
   const neighbors = graph.adjacency.get(selected.id);
   const stats = selected.peer;
   const received = metrics?.received_bytes[selected.id];
+  const traffic = room.localTraffic;
+  const rates = useMemo(() => localRates(traffic), [traffic]);
+  const relays = traffic?.relays ?? [];
+  const relayName = id => relays.find(r => r.peer === id)?.reference ?? id.slice(-8);
+  const routes = (traffic?.peers ?? []).filter(row => selected.infrastructure
+    ? row.relay === selected.id : selected.id === localPeerId || row.peer === selected.id)
+    .map(row => ({...row, label: selected.infrastructure ? displayName(row.peer)
+      : (selected.id === localPeerId ? displayName(row.peer) + " · " : "") +
+        (row.relay ? "Via " + relayName(row.relay) : "Direct")}));
   const fitted = useMemo(() => ({
     x: graph.width / 2, y: graph.height / 2,
     scale: Math.min(1.35, (size.width - 22) / graph.width, (size.height - 30) / graph.height),
@@ -41,8 +87,13 @@ export default function TopologyDialog({ room, displayName, onClose }) {
   const frame = camera ?? fitted;
   const viewWidth = size.width / frame.scale;
   const viewHeight = size.height / frame.scale;
-  const name = id => id === localPeerId ? "You" : displayName(id);
-  const links = lane ? graph.links.filter(link => link.lanes & lane) : graph.links;
+  const name = id => id === localPeerId ? "You" : graph.nodes.get(id)?.infrastructure
+    ? "Relay " + relayName(id).slice(0, 6) : displayName(id);
+  const links = graph.links.filter(link => !lane || (link.lanes & lane)).map(link => {
+    const live = linkTraffic(link, graph.nodes, localPeerId, rates);
+    const title = `${name(link.source)} ↔ ${name(link.target)} · ${linkTitle(link, live?.rates)}`;
+    return { link, live, title };
+  });
 
   useEffect(() => {
     const element = dialog.current;
@@ -122,16 +173,18 @@ export default function TopologyDialog({ room, displayName, onClose }) {
             if (start) setCamera({ scale: start.scale, x: start.x - (event.clientX - start.sx) / start.scale,
               y: start.y - (event.clientY - start.sy) / start.scale });
           }} onLostPointerCapture={() => { drag.current = null; }}>
-          {links.map(link => {
+          {links.map(({ link, title }) => {
             const a = graph.nodes.get(link.source), b = graph.nodes.get(link.target);
             const line = a.x === b.x
               ? `M ${a.x} ${a.y} Q ${a.x + 68} ${(a.y + b.y) / 2} ${b.x} ${b.y}`
               : `M ${a.x} ${a.y} L ${b.x} ${b.y}`;
-            return <g key={a.id + "/" + b.id}><title>{name(a.id)} ↔ {name(b.id)} · {linkTitle(link)}</title>
+            return <g key={a.id + "/" + b.id}><title>{title}</title>
               {link.direct && <path d={line} className="topology-direct" />}
               {link.circuit && <path d={line} className="topology-circuit" />}
             </g>;
           })}
+          {links.map(({ link, live, title }) => live &&
+            <LinkRates key={link.source + "/" + link.target} traffic={live} title={title} />)}
           {[...graph.nodes.values()].map(node => {
             const label = name(node.id);
             const isLocal = node.id === localPeerId;
@@ -154,8 +207,14 @@ export default function TopologyDialog({ room, displayName, onClose }) {
       </div>
       <div className="topology-key"><span className="key-direct">Direct</span><span className="key-circuit">Circuit</span>
         {[...graph.nodes.values()].some(n => n.infrastructure) && <span className="key-server">Relay server</span>}
+        {traffic && <span>↓ Download · ↑ Upload · 3 s average</span>}
         {lane !== 0 && <span>{links.length} reported tree links</span>}
       </div>
+      {relays.length > 0 && <details className="topology-traffic">
+        <summary><ChevronRight size={15} aria-hidden="true" />Relay details ({relays.length})</summary>
+        <p>Each relay total includes this device’s traffic with all peers using that relay.</p>
+        <TrafficTable label="Relay traffic" rows={relays} relays />
+      </details>}
       <section className="topology-inspect">
         <label>Inspect peer
           <select value={selected.id} onChange={event => inspect(event.target.value, true)}>
@@ -171,6 +230,7 @@ export default function TopologyDialog({ room, displayName, onClose }) {
             {stats.direct_promotion_in_flight && " · Attempt in progress"}{stats.direct_promotion_suspended && " · Attempts suspended"}</>}</p>}
         {stats?.direct_connections > 0 && stats?.relayed_connections > 0 && <p>The circuit stays available during handoff while the client verifies delivery over a peer path.</p>}
         {received && <p>Room payload via this peer · {received.map(bytes => bytes.toLocaleString() + " B").join(" / ")}</p>}
+        <TrafficTable label={selected.infrastructure ? "Peers via this relay" : "Local peer traffic"} rows={routes} />
       </section>
       {metrics && <div className="topology-delivery">
         {room.mediaMetrics && <span>Worst audio piece p95 <b>{room.mediaMetrics.worst_receiver_p95_ms ?? '—'} ms</b></span>}

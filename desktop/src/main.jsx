@@ -73,6 +73,7 @@ const initialRoom = {
   peers: [],
   topology: null,
   networkMetrics: null,
+  localTraffic: null,
   audioImports: {},
   mediaMetrics: null,
   peerNames: [],
@@ -1582,6 +1583,7 @@ function applyBackendEvent(current, event) {
     }
     case "media_metrics":return {...current,mediaMetrics:event.payload};
     case "network_metrics": return {...current, networkMetrics:event.payload};
+    case "local_traffic": return {...current, localTraffic:event.payload};
     case "room_directory": {
       const {active, rooms} = event.payload;
       if (active === current.active) return {...current, rooms};
@@ -1790,6 +1792,7 @@ async function previewInvoke(command, args = {}) {
       emitPreview("backend-event", { type: "local_peer_id", payload: "12D3KooW-local-preview" });
       emitPreview("backend-event", { type: "topology", payload: previewTopology(null) });
       emitPreview("backend-event", { type: "peers", payload: previewPeers() });
+      emitPreview("backend-event", { type: "local_traffic", payload: previewTraffic() });
       emitPreview("backend-event", { type: "room_directory", payload: {active: null, rooms: {"light-ear.chat.v1": 3}} });
       return;
     case "leave_room":
@@ -1958,6 +1961,24 @@ function previewTopology(room) {
   };
 }
 
+function previewTraffic() {
+  const relay = "12D3KooW-rendezvous";
+  return {
+    relays: [
+      {peer: relay, reference: "0123456789ab", endpoint: "/dns/relay.example/tcp/4001",
+        circuits: 1, status: "Active", rtt_ms: 42, rates: {rx: 209000, tx: 8800, audio_rx: 192000, audio_tx: 0}},
+      {peer: relay + "-2", reference: "456789abcdef", endpoint: "/dns/relay2.example/tcp/4001",
+        circuits: 0, status: "Standby", rtt_ms: 39, rates: {rx: 480, tx: 260, audio_rx: 0, audio_tx: 0}},
+      {peer: relay + "-3", reference: "89abcdef0123", endpoint: "/dns/relay3.example/tcp/4001",
+        circuits: 0, status: "Standby", rtt_ms: 51, rates: {rx: 150, tx: 95, audio_rx: 0, audio_tx: 0}},
+    ],
+    peers: [
+      {peer: "12D3KooW-bob", relay, rates: {rx: 199000, tx: 4800, audio_rx: 192000, audio_tx: 0}},
+      {peer: "12D3KooW-alice", relay: null, rates: {rx: 970, tx: 201230, audio_rx: 0, audio_tx: 192000}},
+    ],
+  };
+}
+
 function previewPeers() {
   return [
     {
@@ -1986,8 +2007,8 @@ function previewPeers() {
       direct_promotion_in_flight: false,
       direct_promotion_suspended: false,
     },
-    {
-      peer_id: "12D3KooW-rendezvous",
+    ...previewTraffic().relays.map(({ peer }) => ({
+      peer_id: peer,
       kind: "rendezvous",
       route: "direct",
       direct_connections: 1,
@@ -1998,7 +2019,7 @@ function previewPeers() {
       direct_promotion_failures: 0,
       direct_promotion_in_flight: false,
       direct_promotion_suspended: false,
-    },
+    })),
   ];
 }
 
