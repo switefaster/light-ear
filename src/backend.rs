@@ -19,8 +19,7 @@ use anyhow::{Context, Result, anyhow};
 use chrono::Local;
 use futures::{FutureExt, StreamExt};
 use libp2p::{
-    Multiaddr, PeerId, SwarmBuilder, dcutr, gossipsub, identify, mdns, noise, ping, relay,
-    rendezvous,
+    Multiaddr, PeerId, dcutr, gossipsub, identify, mdns, noise, ping, relay, rendezvous,
     swarm::{
         NetworkBehaviour, SwarmEvent,
         behaviour::toggle::Toggle,
@@ -486,63 +485,48 @@ async fn run_network_with_output(
     zero_peer_recovery_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
     let key = libp2p::identity::Keypair::generate_ed25519();
-    let swarm = SwarmBuilder::with_existing_identity(key.clone())
-        .with_tokio()
-        .with_tcp(
-            tcp::Config::default(),
-            noise::Config::new,
-            yamux::Config::default,
-        )?
-        .with_quic()
-        .with_dns()?
-        .with_relay_client(noise::Config::new, yamux::Config::default)?
-        .with_behaviour(
-            |key, relay| -> Result<Behaviour, Box<dyn std::error::Error + Send + Sync>> {
-                let peer_id = key.public().to_peer_id();
-                let gossipsub = build_gossipsub(key, "/light-ear/tree-a/3")?;
-                let identify = identify::Behaviour::new(identify::Config::new(
-                    "/light-ear/0.1.0".to_string(),
-                    key.public(),
-                ));
-                let mdns = if config.no_mdns {
-                    Toggle::from(None)
-                } else {
-                    Toggle::from(Some(mdns::tokio::Behaviour::new(
-                        mdns::Config::default(),
-                        peer_id,
-                    )?))
-                };
+    let traffic = overlay::traffic::Meter::new();
+    let (transport, relay) = traffic.transport(&key)?;
+    let peer_id = key.public().to_peer_id();
+    let gossipsub = build_gossipsub(&key, "/light-ear/tree-a/3")?;
+    let identify = identify::Behaviour::new(identify::Config::new(
+        "/light-ear/0.1.0".to_string(),
+        key.public(),
+    ));
+    let mdns = if config.no_mdns {
+        Toggle::from(None)
+    } else {
+        Toggle::from(Some(mdns::tokio::Behaviour::new(
+            mdns::Config::default(),
+            peer_id,
+        )?))
+    };
 
-                Ok(Behaviour {
-                    media: overlay::transfer::Exchange::new(
-                        [(
-                            libp2p::StreamProtocol::new("/light-ear/media/1"),
-                            libp2p::request_response::ProtocolSupport::Full,
-                        )],
-                        libp2p::request_response::Config::default()
-                            .with_request_timeout(Duration::from_secs(10))
-                            .with_max_concurrent_streams(96),
-                    ),
-                    directory: overlay::Exchange::new(
-                        [(
-                            libp2p::StreamProtocol::new("/light-ear/directory/3"),
-                            libp2p::request_response::ProtocolSupport::Full,
-                        )],
-                        Default::default(),
-                    ),
-                    alternate: Observed::new(build_gossipsub(key, "/light-ear/tree-b/3")?),
-                    gossipsub: Observed::new(gossipsub),
-                    identify,
-                    ping: ping::Behaviour::default(),
-                    relay,
-                    dcutr: dcutr::Behaviour::new(peer_id),
-                    rendezvous: rendezvous::client::Behaviour::new(key.clone()),
-                    mdns,
-                })
-            },
-        )?
-        .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(SWARM_IDLE_CONNECTION_TIMEOUT))
-        .build();
+    let behaviour = Behaviour {
+        media: Default::default(),
+        directory: overlay::Exchange::new(
+            [(
+                libp2p::StreamProtocol::new("/light-ear/directory/3"),
+                libp2p::request_response::ProtocolSupport::Full,
+            )],
+            Default::default(),
+        ),
+        alternate: Observed::new(build_gossipsub(&key, "/light-ear/tree-b/3")?),
+        gossipsub: Observed::new(gossipsub),
+        identify,
+        ping: ping::Behaviour::default(),
+        relay,
+        dcutr: dcutr::Behaviour::new(peer_id),
+        rendezvous: rendezvous::client::Behaviour::new(key.clone()),
+        mdns,
+    };
+    let swarm = libp2p::Swarm::new(
+        transport,
+        behaviour,
+        peer_id,
+        libp2p::swarm::Config::with_tokio_executor()
+            .with_idle_connection_timeout(SWARM_IDLE_CONNECTION_TIMEOUT),
+    );
 
     send_status(
         &ui,
@@ -560,7 +544,7 @@ async fn run_network_with_output(
         )
         .await;
     }
-    let mut swarm = Network::new(swarm, key, initial_room);
+    let mut swarm = Network::new(swarm, traffic, key, initial_room);
     local_media.pieces = Some(swarm.media.client.clone());
     local_media.room_identity = swarm.room.clone().map(|room| (room, swarm.signer()));
     let mut imports: HashMap<String, ImportGuard> = HashMap::new();
@@ -1998,7 +1982,7 @@ fn reconcile_media_references(
 fn build_gossipsub(
     key: &libp2p::identity::Keypair,
     prefix: &'static str,
-) -> Result<gossipsub::Behaviour, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<gossipsub::Behaviour> {
     let message_id_fn = |message: &gossipsub::Message| {
         let mut hasher = DefaultHasher::new();
         message.topic.hash(&mut hasher);
@@ -3028,6 +3012,7 @@ async fn dial_rendezvous_registrations(
             continue;
         }
         discovered += 1;
+        swarm.remember_circuits(peer_id, &addresses);
 
         if is_peer_connected(swarm, peer_id) {
             let effects = connections.learn_direct_addresses(peer_id, addresses, Instant::now());
@@ -8766,7 +8751,7 @@ mod tests {
         JoinHandle<()>,
         tokio::sync::oneshot::Receiver<u16>,
     ) {
-        let mut relay = SwarmBuilder::with_new_identity()
+        let mut relay = libp2p::SwarmBuilder::with_new_identity()
             .with_tokio()
             .with_tcp(
                 tcp::Config::default(),
@@ -8775,7 +8760,13 @@ mod tests {
             )
             .unwrap()
             .with_behaviour(|key| {
-                relay::Behaviour::new(key.public().to_peer_id(), Default::default())
+                relay::Behaviour::new(
+                    key.public().to_peer_id(),
+                    relay::Config {
+                        max_circuit_bytes: 0,
+                        ..Default::default()
+                    },
+                )
             })
             .unwrap()
             .build();
@@ -8803,6 +8794,194 @@ mod tests {
             }
         });
         (endpoint, server, port)
+    }
+
+    // Shape actual TCP egress without changing the relay protocol. The
+    // random pair hash decides which first route gets the 3 Mbps bottleneck.
+    async fn shaped_relay() -> (
+        Multiaddr,
+        std::sync::Arc<AtomicU64>,
+        JoinHandle<()>,
+        JoinHandle<()>,
+    ) {
+        use libp2p::multiaddr::Protocol;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+        let (endpoint, server) = test_relay_server().await;
+        let port = endpoint
+            .iter()
+            .find_map(|p| match p {
+                Protocol::Tcp(port) => Some(port),
+                _ => None,
+            })
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = peer_id_from_multiaddr(&endpoint).unwrap();
+        let addr = format!(
+            "/ip4/127.0.0.1/tcp/{}/p2p/{relay}",
+            listener.local_addr().unwrap().port()
+        )
+        .parse()
+        .unwrap();
+        let speed = std::sync::Arc::new(AtomicU64::new(200));
+        let limit = speed.clone();
+        let proxy = tokio::spawn(async move {
+            let mut sockets = tokio::task::JoinSet::new();
+            loop {
+                let (client, _) = listener.accept().await.unwrap();
+                let upstream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                let mbps = limit.clone();
+                sockets.spawn(async move {
+                    let (mut from_client, mut to_client) = client.into_split();
+                    let (mut from_relay, mut to_relay) = upstream.into_split();
+                    let forward = tokio::io::copy(&mut from_client, &mut to_relay);
+                    let receive = async {
+                        let mut buf = [0u8; 16384];
+                        let mut next = Instant::now();
+                        loop {
+                            let n = from_relay.read(&mut buf).await?;
+                            if n == 0 {
+                                return io::Result::Ok(());
+                            }
+                            next = next.max(Instant::now() - Duration::from_millis(5))
+                                + Duration::from_micros(
+                                    n as u64 * 8 / mbps.load(Ordering::Relaxed),
+                                );
+                            time::sleep_until(next).await;
+                            to_client.write_all(&buf[..n]).await?;
+                        }
+                    };
+                    tokio::select! { _ = forward => {}, _ = receive => {} }
+                });
+            }
+        });
+        (addr, speed, proxy, server)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn three_relays_move_verified_pieces_off_a_congested_circuit() {
+        use libp2p::multiaddr::Protocol;
+        let servers = [
+            shaped_relay().await,
+            shaped_relay().await,
+            shaped_relay().await,
+        ];
+        let config = |name: &str, peer| BackendConfig {
+            name: name.into(),
+            topic: "balancing".into(),
+            listen: vec!["/memory/1".parse().unwrap()],
+            peer,
+            relay: servers.iter().map(|s| s.0.clone()).collect(),
+            no_mdns: true,
+        };
+        let mut owner = test_network(config("source", vec![]));
+        let source = wait_for_local_peer(&mut owner).await;
+        for _ in 0..3 {
+            owner.recv_matching(Duration::from_secs(15), |e| {
+                matches!(e, UiEvent::Log(e) if e.code == "network.listening" && e.details["circuit"] == true).then_some(())
+            }).await;
+        }
+        let seeds = servers
+            .iter()
+            .map(|s| {
+                s.0.clone()
+                    .with(Protocol::P2pCircuit)
+                    .with(Protocol::P2p(source))
+            })
+            .collect();
+        let mut listener = test_network(config("listener", seeds));
+        let first = listener
+            .recv_matching(Duration::from_secs(15), |e| match e {
+                UiEvent::Log(e) if e.code == "network.circuit_connected" => {
+                    e.details["relay"].as_str().map(str::to_owned)
+                }
+                _ => None,
+            })
+            .await;
+        let mut others = [12, 200].into_iter();
+        for (endpoint, rate, _, _) in &servers {
+            let mbps = if crate::diagnostics::short_ref(peer_id_from_multiaddr(endpoint).unwrap())
+                == first
+            {
+                3
+            } else {
+                others.next().unwrap()
+            };
+            rate.store(mbps, Ordering::Relaxed);
+        }
+        wait_for_peer_count(&mut owner, 1).await;
+        owner
+            .commands
+            .send(NetworkCommand::MediaUploadLimit(4096))
+            .await
+            .unwrap();
+        let file = crate::local_audio::tests::wav(1800);
+        let d = import_test_audio(&mut owner, &file, "balancing").await;
+        let client = test_media_client(&listener).await;
+        let mut fetches = futures::stream::iter(0..d.count() - 1)
+            .map(|i| client.fetch(&d, i, false))
+            .buffer_unordered(6);
+        let mut completed = 0;
+        let mut observed = HashSet::new();
+        let mut switched = None;
+        time::timeout(Duration::from_secs(48), async {
+            loop {
+                tokio::select! {
+                    Some(piece) = fetches.next() => { piece.unwrap(); completed += 1; }
+                    Some(event) = listener.events.recv() => match event {
+                        UiEvent::LocalTraffic {relays, peers} => {
+                            for r in relays {
+                                if r.rates.audio_rx > 0 && r.rates.rx > 0 {
+                                    assert!(peers.iter().any(|p| p.peer == source.to_string() &&
+                                        p.relay.as_ref() == Some(&r.peer) && p.rates.audio_rx > 0));
+                                    observed.insert(r.reference);
+                                }
+                            }
+                        }
+                        UiEvent::Log(e) if e.code == "network.relay_switched" => {
+                            switched = e.details["relay"].as_str().map(str::to_owned);
+                            break;
+                        }
+                        UiEvent::Log(e) if e.code.starts_with("network.relay_trial") => {
+                            eprintln!("{} {:?}", e.code, e.details);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        })
+        .await
+        .expect("a verified faster circuit should win");
+        let winner = switched.unwrap();
+        assert_ne!(winner, first);
+        assert!(completed > 10 && observed.contains(&first) && observed.contains(&winner));
+        owner
+            .recv_matching(Duration::from_secs(5), |event| match event {
+                UiEvent::LocalTraffic { relays, peers } => relays.into_iter().find_map(|r| {
+                    (r.reference == winner
+                        && r.rates.tx > 0
+                        && r.rates.audio_tx > 0
+                        && peers
+                            .iter()
+                            .any(|p| p.relay.as_ref() == Some(&r.peer) && p.rates.audio_tx > 0))
+                    .then_some(())
+                }),
+                _ => None,
+            })
+            .await;
+        drop(fetches);
+        let end = d.count() - 1;
+        let final_piece = time::timeout(Duration::from_secs(10), client.fetch(&d, end, false))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(final_piece.valid(&d, end));
+        owner.abort();
+        listener.abort();
+        for (_, _, proxy, server) in servers {
+            proxy.abort();
+            server.abort();
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

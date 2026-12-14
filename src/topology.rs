@@ -47,8 +47,6 @@ pub fn view(directory: &Directory) -> TopologyView {
                 lanes: link.lanes & back.lanes,
                 rtt_ms: link.rtt_ms.max(back.rtt_ms),
                 degraded: link.degraded || back.degraded,
-                media_bytes: link.media_rx.saturating_add(back.media_rx),
-                media_relay_bytes: link.media_relay_rx.saturating_add(back.media_relay_rx),
             })
             .collect(),
     }

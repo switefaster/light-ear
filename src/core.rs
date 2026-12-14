@@ -217,8 +217,6 @@ pub struct TopologyLink {
     pub target: String,
     pub direct: bool,
     pub lanes: u8,
-    pub media_bytes: u64,
-    pub media_relay_bytes: u64,
     pub rtt_ms: u32,
     pub degraded: bool,
 }
@@ -229,9 +227,40 @@ pub struct TopologyView {
     pub links: Vec<TopologyLink>,
 }
 
+/// Local rates in bytes per second. Audio is a subset of stream traffic.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrafficRates {
+    pub rx: u64,
+    pub tx: u64,
+    pub audio_rx: u64,
+    pub audio_tx: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerTraffic {
+    pub peer: String,
+    pub relay: Option<String>,
+    pub rates: TrafficRates,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelayTraffic {
+    pub peer: String,
+    pub reference: String,
+    pub endpoint: String,
+    pub circuits: usize,
+    pub rtt_ms: Option<u32>,
+    pub status: String,
+    pub rates: TrafficRates,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
 pub enum FrontendEvent {
+    LocalTraffic {
+        relays: Vec<RelayTraffic>,
+        peers: Vec<PeerTraffic>,
+    },
     Topology(TopologyView),
     AudioImport {
         id: String,

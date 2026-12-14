@@ -16,6 +16,8 @@ connections when direct addresses become usable so relay traffic stays bounded.
   queue sync, voting, playback state sync, relay-to-direct promotion.
 - `src/directory.rs`, `src/topology.rs`, `src/overlay.rs`, `src/observed_gossip.rs`: signed discovery, bridge detection, room forwarding trees and connection-level delivery observations.
 - `src/relay_balance.rs` ranks circuit dials per peer pair and checks replacement circuits using local latency, load and verified delivery observations.
+- `src/traffic.rs` measures local libp2p streams. Relay socket rates already include circuit traffic. Keep live rates UI-only and leave legacy byte totals zero in locally signed presence.
+- `src/media_exchange.rs` scopes the existing media protocol to each connection. Pair each request ID with its connection ID, including errors and upload completions.
 - `src/core.rs`: shared protocol and UI-facing data types plus small utilities.
 - `src/netease.rs`: NetEase Music song metadata and public MP3 resolution. Share the canonical song ID and public endpoint. Resolve expiring CDN URLs locally for playback and lookahead.
 - `src/bin/light-ear-relay.rs`: public relay/rendezvous node plus topology
@@ -51,6 +53,8 @@ boundaries:
   concurrent starts and restart behavior. Both CI workflows run these tests.
 - `cargo check --manifest-path src-tauri\Cargo.toml`
 - `npm.cmd run build`
+- `node --test desktop/src/topology.test.js` for local traffic display and accounting.
+- `cargo test --lib --locked three_relays_move_verified_pieces_off_a_congested_circuit` for automatic relay balancing with shaped loopback traffic.
 - Updater manifest generation: `node --test .github/scripts/updater-manifest.test.cjs`
 - AAC enhancement/release parity check: `cargo check --features fdk-aac-decoder`
 - Optional live Bilibili playback check: `cargo test --lib live_bilibili_prepares_playable_audio_window -- --ignored --nocapture`. Set `LIGHT_EAR_TEST_BVID` to test another public video.

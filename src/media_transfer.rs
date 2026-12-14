@@ -5,7 +5,11 @@ use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
-pub(in crate::backend) type Exchange = rr::Behaviour<Codec>;
+#[path = "media_exchange.rs"]
+mod exchange;
+pub(in crate::backend) use exchange::Exchange;
+use libp2p::swarm::ConnectionId;
+type Inbound = (ConnectionId, rr::InboundRequestId);
 #[derive(Clone, Default)]
 pub(in crate::backend) struct Codec;
 #[derive(Debug, Clone)]
@@ -148,10 +152,10 @@ impl rr::Codec for Codec {
 type Channel = rr::ResponseChannel<Option<Piece>>;
 enum Waiter {
     Local(oneshot::Sender<Option<Piece>>, Instant),
-    Remote(PeerId, rr::InboundRequestId, Channel, usize),
+    Remote(PeerId, Inbound, Channel, usize),
 }
 struct Flight {
-    circuit_retries: usize,
+    retry_avoiding: Option<ConnectionId>,
     scope: Arc<std::sync::atomic::AtomicBool>,
     req: Request,
     wait: Vec<Waiter>,
@@ -168,7 +172,7 @@ struct Upload {
     room: String,
     root: local_audio::Hash,
     peer: PeerId,
-    id: rr::InboundRequestId,
+    id: Inbound,
     channel: Channel,
     lane: usize,
     p: Arc<Piece>,
@@ -201,7 +205,6 @@ struct LinkStats {
     rx: u64,
     tx: u64,
     relay: u64,
-    relay_rx: u64,
     latency_ms: u64,
     outstanding_bytes: u64,
 }
@@ -229,9 +232,9 @@ pub(in crate::backend) struct Media {
     disk_tx: mpsc::Sender<DiskResult>,
     disk_rx: mpsc::Receiver<DiskResult>,
     flights: HashMap<PieceKey, Flight>,
-    outbound: HashMap<rr::OutboundRequestId, PendingRequest>,
+    outbound: HashMap<(ConnectionId, rr::OutboundRequestId), PendingRequest>,
     uploads: VecDeque<Upload>,
-    sent: HashMap<rr::InboundRequestId, (usize, usize)>,
+    sent: HashMap<Inbound, (usize, usize, Instant)>,
     links: BTreeMap<String, LinkStats>,
     copies: HashMap<(PeerId, PieceKey), Instant>,
     pub(in crate::backend) limit: usize,
@@ -340,10 +343,22 @@ impl Media {
     pub(in crate::backend) fn busy(&self) -> bool {
         !self.flights.is_empty() || !self.uploads.is_empty()
     }
-    pub(super) fn received(&self, p: &PeerId) -> (u64, u64) {
-        self.links
-            .get(&p.to_string())
-            .map_or((0, 0), |s| (s.rx, s.relay_rx))
+    pub(super) fn outstanding(&self, id: ConnectionId) -> (usize, Option<Instant>, bool) {
+        let mut count = 0;
+        let mut receiving = false;
+        let oldest = self
+            .outbound
+            .iter()
+            .filter_map(|(&(c, _), req)| (c == id).then_some(req.started))
+            .inspect(|_| receiving = true)
+            .chain(
+                self.sent
+                    .iter()
+                    .filter_map(|(&(c, _), &(_, _, start))| (c == id).then_some(start)),
+            )
+            .inspect(|_| count += 1)
+            .min();
+        (count, oldest, receiving)
     }
 }
 impl Network {
@@ -500,7 +515,7 @@ impl Network {
         self.media.flights.insert(
             key.clone(),
             Flight {
-                circuit_retries: 0,
+                retry_avoiding: None,
                 scope: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 req,
                 wait: vec![w],
@@ -525,6 +540,19 @@ impl Network {
             let _ = tx.blocking_send(DiskResult(key, gen_id, p));
         });
     }
+    fn retry_other_socket(&mut self, key: &PieceKey, p: PeerId, id: ConnectionId) {
+        if self
+            .routes
+            .get(&p)
+            .is_some_and(|r| r.keys().any(|other| *other != id))
+            && let Some(f) = self.media.flights.get_mut(key)
+            && f.retry_avoiding.is_none()
+        {
+            f.retry_avoiding = Some(id);
+            f.tried.remove(&p);
+        }
+    }
+
     fn media_route(&mut self, key: &PieceKey) {
         let Some(f) = self.media.flights.get(key) else {
             return;
@@ -610,6 +638,10 @@ impl Network {
             self.media_finish(key, None);
             return;
         };
+        let Some(connection) = self.media_connection(p, f.retry_avoiding, true) else {
+            self.media_finish(key, None);
+            return;
+        };
         let f = self.media.flights.get_mut(key).unwrap();
         let mut req = f.req.clone();
         req.lane = lane;
@@ -622,7 +654,15 @@ impl Network {
             self.media.assigned[lane] += bytes;
         }
         f.tried.insert(p);
-        let id = self.inner.behaviour_mut().media.send_request(&p, req);
+        let Some(id) = self
+            .inner
+            .behaviour_mut()
+            .media
+            .send_request(p, connection, req)
+        else {
+            self.media_finish(key, None);
+            return;
+        };
         self.media.outbound.insert(
             id,
             PendingRequest {
@@ -730,7 +770,7 @@ impl Network {
                             .inner
                             .behaviour_mut()
                             .media
-                            .send_response(channel, None);
+                            .send_response(id.0, channel, None);
                     }
                 }
             }
@@ -774,11 +814,11 @@ impl Network {
                     || !r.d.valid(&r.d.info.room)
                     || r.have.len() > 32
                 {
-                    let _ = self
-                        .inner
-                        .behaviour_mut()
-                        .media
-                        .send_response(channel, None);
+                    let _ = self.inner.behaviour_mut().media.send_response(
+                        connection_id,
+                        channel,
+                        None,
+                    );
                     return;
                 }
                 if !r.have.is_empty() {
@@ -789,18 +829,23 @@ impl Network {
                             }
                         }
                     }
-                    let _ = self
-                        .inner
-                        .behaviour_mut()
-                        .media
-                        .send_response(channel, None);
+                    let _ = self.inner.behaviour_mut().media.send_response(
+                        connection_id,
+                        channel,
+                        None,
+                    );
                     return;
                 }
                 let lane = r.lane;
                 let source = (self.room.as_ref() == Some(&r.d.info.room))
                     .then(|| player.and_then(|p| p.buffered_source(&r.d)))
                     .flatten();
-                self.media_begin(r, Waiter::Remote(peer, request_id, channel, lane), source)
+                self.balance.requested(connection_id, Instant::now());
+                self.media_begin(
+                    r,
+                    Waiter::Remote(peer, (connection_id, request_id), channel, lane),
+                    source,
+                )
             }
             rr::Event::Message {
                 peer,
@@ -819,7 +864,7 @@ impl Network {
                     started: start,
                     bytes,
                     ..
-                }) = self.media.outbound.remove(&request_id)
+                }) = self.media.outbound.remove(&(connection_id, request_id))
                 else {
                     return;
                 };
@@ -836,8 +881,8 @@ impl Network {
                     s.rx += p.bytes.len() as u64;
                     if !direct {
                         s.relay += p.bytes.len() as u64;
-                        s.relay_rx += p.bytes.len() as u64
                     }
+                    self.count_audio(peer, connection_id, p.bytes.len(), 0);
                 }
                 let Some(f) = self.media.flights.get(&key).filter(|f| f.generation == g) else {
                     return;
@@ -877,19 +922,7 @@ impl Network {
                         let _ = tx.blocking_send(DiskResult(key, g, stored.then_some(p)));
                     });
                 } else {
-                    // request-response round-robins sockets. A healthy dual-connected supplier
-                    // refuses media on its circuit. Retry until its direct socket is selected.
-                    if !direct
-                        && self
-                            .routes
-                            .get(&peer)
-                            .is_some_and(|r| r.values().any(|v| v.0))
-                        && let Some(f) = self.media.flights.get_mut(&key)
-                        && f.circuit_retries < self.routes[&peer].len()
-                    {
-                        f.circuit_retries += 1;
-                        f.tried.remove(&peer);
-                    }
+                    self.retry_other_socket(&key, peer, connection_id);
                     self.media_route(&key)
                 }
             }
@@ -905,24 +938,36 @@ impl Network {
                     peer: p,
                     bytes,
                     ..
-                }) = self.media.outbound.remove(&request_id)
+                }) = self.media.outbound.remove(&(connection_id, request_id))
                 {
-                    if matches!(
-                        error,
-                        rr::OutboundFailure::Timeout | rr::OutboundFailure::ConnectionClosed
-                    ) {
+                    // A handoff closes streams on the retired circuit. Retry
+                    // them on the surviving socket without penalizing the peer.
+                    let handoff = matches!(error, rr::OutboundFailure::ConnectionClosed)
+                        && self
+                            .routes
+                            .get(&p)
+                            .is_some_and(|r| r.keys().any(|id| *id != connection_id));
+                    if !handoff
+                        && matches!(
+                            error,
+                            rr::OutboundFailure::Timeout | rr::OutboundFailure::ConnectionClosed
+                        )
+                    {
                         self.balance.failed(connection_id);
                         self.congestion(p)
                     }
                     let s = self.media.links.entry(p.to_string()).or_default();
                     s.outstanding_bytes = s.outstanding_bytes.saturating_sub(bytes);
-                    s.latency_ms = s.latency_ms.max(500);
+                    if !handoff {
+                        s.latency_ms = s.latency_ms.max(500);
+                    }
                     if self
                         .media
                         .flights
                         .get(&key)
                         .is_some_and(|f| f.generation == g)
                     {
+                        self.retry_other_socket(&key, p, connection_id);
                         self.media_route(&key)
                     }
                 }
@@ -933,9 +978,12 @@ impl Network {
                 request_id,
                 ..
             } => {
-                if let Some((bytes, lane)) = self.media.sent.remove(&request_id) {
+                if let Some((bytes, lane, started)) =
+                    self.media.sent.remove(&(connection_id, request_id))
+                {
                     if bytes > 0 {
-                        self.balance.sent(connection_id, Instant::now());
+                        self.balance.sent(connection_id, started, Instant::now());
+                        self.count_audio(peer, connection_id, 0, bytes);
                     }
                     self.media.lane_bytes[lane] += bytes as u64;
                     let s = self.media.links.entry(peer.to_string()).or_default();
@@ -950,8 +998,19 @@ impl Network {
                     }
                 }
             }
-            rr::Event::InboundFailure { request_id, .. } => {
-                self.media.sent.remove(&request_id);
+            rr::Event::InboundFailure {
+                connection_id,
+                request_id,
+                ..
+            } => {
+                if self
+                    .media
+                    .sent
+                    .remove(&(connection_id, request_id))
+                    .is_some()
+                {
+                    self.balance.failed(connection_id);
+                }
             }
         }
     }
@@ -1017,8 +1076,11 @@ impl Network {
         if now >= self.media.next_have {
             self.media.next_have = now + Duration::from_millis(250);
             for ((peer, room, _), req) in std::mem::take(&mut self.media.have_updates) {
-                if self.media_admits(&room, req.lane, &peer) && self.media_authorized(&req.d) {
-                    self.inner.behaviour_mut().media.send_request(&peer, req);
+                if self.media_admits(&room, req.lane, &peer)
+                    && self.media_authorized(&req.d)
+                    && let Some(id) = self.media_connection(peer, None, false)
+                {
+                    self.inner.behaviour_mut().media.send_request(peer, id, req);
                 }
             }
         }
@@ -1072,10 +1134,10 @@ impl Network {
                 .inner
                 .behaviour_mut()
                 .media
-                .send_response(u.channel, Some((*u.p).clone()))
+                .send_response(u.id.0, u.channel, Some((*u.p).clone()))
                 .is_ok()
             {
-                self.media.sent.insert(u.id, (bytes, u.lane));
+                self.media.sent.insert(u.id, (bytes, u.lane, now));
                 self.media.credit -= bytes as f64;
             }
         }

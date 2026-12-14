@@ -48,7 +48,15 @@ fn signing_bytes(record: &Presence) -> Vec<u8> {
     bytes
 }
 impl Signed {
-    pub fn new(record: Presence, key: &identity::Keypair) -> Self {
+    pub fn new(mut record: Presence, key: &identity::Keypair) -> Self {
+        // Only sanitize our own records. Preserve signed bytes from older
+        // peers on verification and forwarding.
+        for link in &mut record.links {
+            link.payload_bytes = [0; 2];
+            link.circuit_bytes = 0;
+            link.media_rx = 0;
+            link.media_relay_rx = 0;
+        }
         let signature = key.sign(&signing_bytes(&record)).expect("ed25519 signing");
         Self {
             record,
@@ -252,6 +260,37 @@ mod tests {
             key,
         )
     }
+    #[test]
+    fn local_signing_hides_link_bytes_and_accepts_legacy_signatures() {
+        let key = identity::Keypair::generate_ed25519();
+        let mut legacy = entry(&key, 1, None);
+        legacy.record.links.push(Link {
+            peer: identity::Keypair::generate_ed25519()
+                .public()
+                .to_peer_id()
+                .to_string(),
+            direct: false,
+            lanes: 3,
+            payload_bytes: [10, 20],
+            circuit_bytes: 30,
+            media_rx: 50,
+            media_relay_rx: 40,
+            rtt_ms: 25,
+            degraded: false,
+        });
+        legacy.signature = key.sign(&signing_bytes(&legacy.record)).unwrap();
+        assert!(legacy.valid(100));
+        let local = Signed::new(legacy.record, &key);
+        assert!(local.valid(100));
+        let link = &local.record.links[0];
+        assert_eq!(link.payload_bytes, [0; 2]);
+        assert_eq!(
+            (link.circuit_bytes, link.media_rx, link.media_relay_rx),
+            (0, 0, 0)
+        );
+        assert_eq!((link.rtt_ms, link.lanes), (25, 3));
+    }
+
     #[test]
     fn signed_room_lease_cannot_be_extended_by_replay_or_tampering() {
         let key = identity::Keypair::generate_ed25519();

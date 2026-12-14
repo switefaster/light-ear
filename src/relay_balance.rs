@@ -1,4 +1,4 @@
-//! Local, connection-specific observations. No speed tests or directory changes.
+//! Local, connection-specific relay scoring and make-before-break trials.
 use super::*;
 use libp2p::swarm::ConnectionId;
 use sha2::{Digest, Sha256};
@@ -6,6 +6,8 @@ use sha2::{Digest, Sha256};
 const FRESH: Duration = Duration::from_secs(90);
 const GRACE: Duration = Duration::from_secs(10);
 const PCM_RATE: f64 = crate::buffered_audio::BYTES_PER_MS as f64 * 1000.;
+const TRIAL_TIMEOUT: Duration = Duration::from_secs(25);
+const RETRY: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub(super) struct Balance {
@@ -15,7 +17,19 @@ pub(super) struct Balance {
     failures: HashMap<(PeerId, PeerId), Instant>,
     cooldown: HashMap<PeerId, Instant>,
     trial: Option<Trial>,
-    fallback: HashMap<ConnectionId, (PeerId, Vec<Multiaddr>)>,
+    pending: HashMap<ConnectionId, PendingDial>,
+    discovered: HashMap<PeerId, Vec<(Instant, Multiaddr)>>,
+    loads: HashMap<PeerId, f64>,
+    verified: HashMap<PeerId, u64>,
+    sequence: u64,
+    notices: VecDeque<Event>,
+}
+
+struct PendingDial {
+    peer: PeerId,
+    relay: PeerId,
+    remaining: Vec<Multiaddr>,
+    condition: PeerCondition,
 }
 
 struct Trial {
@@ -30,11 +44,19 @@ struct Circuit {
     relay: PeerId,
     opened: Instant,
     rtt: Option<f64>,
+    baseline: Option<f64>,
+    scheduled: u64,
+    requested: Option<Instant>,
+    flush_ms: Option<f64>,
+    outstanding: usize,
+    waiting_for_piece: bool,
+    backlog: bool,
+    stalled: bool,
     delivery: Option<Instant>,
     media: Option<Instant>,
     sent: Option<Instant>,
     // Average verified payload over busy intervals, including overlapping reads once.
-    window: Option<(Instant, usize)>,
+    window: (Duration, usize, usize),
     rate: Option<f64>,
     slow_windows: u8,
     failures: u8,
@@ -48,6 +70,30 @@ fn relay_id(address: &Multiaddr) -> Option<PeerId> {
     circuit_relay_endpoint(address).and_then(|base| peer_id_from_multiaddr(&base))
 }
 
+pub(super) fn endpoint_relay(point: &libp2p::core::ConnectedPoint) -> Option<PeerId> {
+    use libp2p::core::ConnectedPoint::*;
+    relay_id(match point {
+        Dialer { address, .. } => address,
+        Listener { local_addr, .. } => local_addr,
+    })
+}
+
+impl Circuit {
+    fn active(&self, now: Instant) -> bool {
+        self.outstanding > 0
+            || self
+                .media
+                .max(self.sent)
+                .is_some_and(|t| now.saturating_duration_since(t) < GRACE)
+    }
+    fn queued(&self) -> bool {
+        self.stalled || self.backlog || self.flush_ms.is_some_and(|v| v > 500.)
+    }
+    fn inflated(&self) -> bool {
+        matches!((self.rtt, self.baseline), (Some(ms), Some(base)) if ms > base * 1.5 + 30.)
+    }
+}
+
 impl Balance {
     fn opened(&mut self, id: ConnectionId, peer: PeerId, relay: PeerId, now: Instant) {
         self.circuits.insert(
@@ -57,10 +103,18 @@ impl Balance {
                 relay,
                 opened: now,
                 rtt: None,
+                baseline: None,
+                scheduled: 0,
+                requested: None,
+                flush_ms: None,
+                outstanding: 0,
+                waiting_for_piece: false,
+                backlog: false,
+                stalled: false,
                 delivery: None,
                 media: None,
                 sent: None,
-                window: None,
+                window: Default::default(),
                 rate: None,
                 slow_windows: 0,
                 failures: 0,
@@ -75,7 +129,10 @@ impl Balance {
             .as_ref()
             .is_some_and(|t| id == t.old || id == t.new)
         {
-            self.trial = None;
+            let t = self.trial.take().unwrap();
+            if id == t.new {
+                self.rejected(&t, Instant::now(), "closed");
+            }
         }
     }
 
@@ -93,6 +150,7 @@ impl Balance {
         let ms = (d.as_secs_f64() * 1000.).max(1.);
         if let Some(c) = self.circuits.get_mut(&id) {
             c.rtt = Some(smooth(c.rtt, ms));
+            c.baseline = Some(c.baseline.map_or(ms, |base| base.min(ms)));
         } else if relay {
             let value = smooth(self.control.get(&peer).map(|s| s.1), ms);
             self.control.insert(peer, (Instant::now(), value));
@@ -112,9 +170,24 @@ impl Balance {
         }
     }
 
-    pub(super) fn sent(&mut self, id: ConnectionId, now: Instant) {
+    pub(super) fn requested(&mut self, id: ConnectionId, now: Instant) {
+        if let Some(c) = self.circuits.get_mut(&id) {
+            // An admitted request following a completed response proves
+            // continued two-way use of this socket by the remote listener.
+            if c.sent.is_some() {
+                c.delivery = Some(now);
+            }
+            c.requested = Some(now);
+        }
+    }
+
+    pub(super) fn sent(&mut self, id: ConnectionId, started: Instant, now: Instant) {
         if let Some(c) = self.circuits.get_mut(&id) {
             c.sent = Some(now);
+            c.flush_ms = Some(smooth(
+                c.flush_ms,
+                now.saturating_duration_since(started).as_secs_f64() * 1000.,
+            ));
         }
     }
 
@@ -123,69 +196,140 @@ impl Balance {
             return;
         };
         if c.media
-            .is_some_and(|last| now.duration_since(last) >= FRESH)
+            .is_none_or(|last| now.saturating_duration_since(last) >= FRESH)
         {
             c.rate = None;
             c.slow_windows = 0;
+            c.window = Default::default();
         }
-        if c.media
-            .is_none_or(|last| start.saturating_duration_since(last) > Duration::from_millis(500))
-        {
-            c.window = Some((start, 0));
-        }
+        // Do not charge idle gaps, or count concurrent requests' time twice.
+        let since = c.media.map_or(start, |last| last.max(start));
+        c.window.0 += now.saturating_duration_since(since);
+        c.window.1 += bytes;
+        c.window.2 += 1;
         c.delivery = Some(now);
         c.media = Some(now);
+        *self.verified.entry(c.relay).or_default() += bytes as u64;
         c.failures = 0;
-        let (since, total) = c.window.get_or_insert((start, 0));
-        *total += bytes;
-        let elapsed = now.duration_since(*since);
-        if elapsed >= Duration::from_secs(1) {
-            let rate = smooth(c.rate, *total as f64 / elapsed.as_secs_f64());
+        let (busy, total, pieces) = c.window;
+        if busy >= Duration::from_secs(1) || (pieces >= 4 && busy >= Duration::from_millis(50)) {
+            let rate = smooth(c.rate, total as f64 / busy.as_secs_f64());
             c.rate = Some(rate);
             c.slow_windows = if rate < PCM_RATE {
                 c.slow_windows.saturating_add(1)
             } else {
                 0
             };
-            c.window = Some((now, 0));
-            let observed = smooth(self.recent.get(&c.relay).map(|s| s.1), rate);
-            self.recent.insert(c.relay, (now, observed));
+            c.window = Default::default();
+            // A busy window gives a lower bound. Sparse playback cannot erase
+            // a previously demonstrated high rate, or punish an unused relay.
+            let relay = c.relay;
+            self.learn(relay, now, rate);
         }
     }
 
-    // Weighted rendezvous hashing gives both ends the same stable distribution
-    // on cold start. Multiple IP addresses do not give a relay extra votes.
+    fn learn(&mut self, relay: PeerId, now: Instant, rate: f64) {
+        if rate > self.capacity(relay, now) {
+            self.recent.insert(relay, (now, rate));
+        }
+    }
+
+    // Multiple concurrent listeners can demonstrate more aggregate capacity
+    // than any individual transfer. Never feed unverified socket bytes here.
+    pub(super) fn sample_verified(&mut self, now: Instant, elapsed: Duration) {
+        for (relay, bytes) in std::mem::take(&mut self.verified) {
+            self.learn(relay, now, bytes as f64 / elapsed.as_secs_f64());
+        }
+    }
+
+    fn capacity(&self, relay: PeerId, now: Instant) -> f64 {
+        let Some(&(at, rate)) = self.recent.get(&relay) else {
+            return PCM_RATE;
+        };
+        let age = now.saturating_duration_since(at).as_secs_f64() / FRESH.as_secs_f64();
+        PCM_RATE + (rate - PCM_RATE).max(0.) * (1. - age).max(0.)
+    }
+
+    pub(super) fn relay(&self, id: ConnectionId) -> Option<PeerId> {
+        self.circuits.get(&id).map(|c| c.relay)
+    }
+
+    pub(super) fn load(&mut self, relay: PeerId, rates: &crate::core::TrafficRates) {
+        self.loads.insert(relay, (rates.rx + rates.tx) as f64);
+    }
+
+    pub(super) fn summary(
+        &self,
+        relay: PeerId,
+        now: Instant,
+        connected: bool,
+    ) -> (usize, Option<u32>, &'static str) {
+        let links = self.circuits.values().filter(|c| c.relay == relay);
+        let count = links.clone().count();
+        let status = if !connected {
+            "Offline"
+        } else if self.trial.as_ref().is_some_and(|t| t.relay == relay) {
+            "Testing"
+        } else if links
+            .clone()
+            .any(|c| c.active(now) && (c.queued() || c.slow_windows >= 2 || c.inflated()))
+        {
+            "Congested"
+        } else if links.clone().any(|c| c.active(now)) {
+            "Active"
+        } else if count > 0 {
+            "Connected"
+        } else {
+            "Standby"
+        };
+        (
+            count,
+            self.control.get(&relay).map(|(_, d)| d.round() as u32),
+            status,
+        )
+    }
+
+    fn active(&self, relay: PeerId, now: Instant) -> usize {
+        self.circuits
+            .values()
+            .filter(|c| c.relay == relay && c.active(now))
+            .count()
+    }
+
+    // Project one more audio stream. Tie-break close scores by the ordered
+    // peer pair, without letting the hash outweigh real load differences.
     fn score(&self, local: PeerId, peer: PeerId, relay: PeerId, now: Instant) -> f64 {
         let hash = Sha256::new()
             .chain_update(local.min(peer).to_bytes())
             .chain_update(local.max(peer).to_bytes())
             .chain_update(relay.to_bytes())
             .finalize();
-        let bucket = u32::from_be_bytes(hash[..4].try_into().unwrap());
-        let random = (bucket as f64 + 1.) / (u32::MAX as f64 + 2.);
-        let mut load = 0.;
+        let jitter = u32::from_be_bytes(hash[..4].try_into().unwrap()) as f64 / u32::MAX as f64;
+        let mut projected = 0.;
+        let mut pressure = 0.;
         let mut rtt = self.control.get(&relay).map_or(120., |s| s.1 * 2.);
         for c in self.circuits.values().filter(|c| c.relay == relay) {
             if c.peer == peer {
                 rtt = c.rtt.unwrap_or(rtt);
             } else {
-                load += if c
-                    .media
-                    .max(c.sent)
-                    .is_some_and(|t| now.duration_since(t) < GRACE)
-                {
-                    1.
-                } else {
-                    0.15
-                };
+                projected += if c.active(now) { 0.5 } else { 0.15 };
+            }
+            if c.active(now) && (c.queued() || c.inflated() || c.slow_windows >= 2) {
+                pressure += 1.;
             }
         }
-        let capacity = self
-            .recent
+        let load = self
+            .loads
             .get(&relay)
-            .map_or(1., |s| (s.1 / PCM_RATE).clamp(0.1, 3.));
+            .copied()
+            .unwrap_or_default()
+            .max(projected * PCM_RATE);
+        let pending = self.pending.values().filter(|p| p.relay == relay).count();
+        let demand = load + (1 + pending) as f64 * PCM_RATE;
         let latency = 1. + (rtt / 220.).powi(2);
-        -random.ln() * latency * (1. + load) / capacity
+        // A previously fast link can be congested now. Queueing takes
+        // precedence over historical capacity.
+        (1. + 0.1 * jitter) * latency * (demand / self.capacity(relay, now) + pressure)
     }
 
     pub(super) fn rank(
@@ -223,9 +367,13 @@ impl Balance {
     }
 
     fn expire(&mut self, now: Instant) {
+        self.discovered.retain(|_, addresses| {
+            addresses.retain(|(at, _)| now.saturating_duration_since(*at) < FRESH);
+            !addresses.is_empty()
+        });
         self.recent.retain(|_, s| now.duration_since(s.0) < FRESH);
         self.control.retain(|_, s| now.duration_since(s.0) < FRESH);
-        self.failures.retain(|_, t| now.duration_since(*t) < FRESH);
+        self.failures.retain(|_, t| now.duration_since(*t) < RETRY);
         for c in self.circuits.values_mut() {
             if !self.failures.contains_key(&(c.peer, c.relay)) {
                 c.failures = 0;
@@ -234,49 +382,95 @@ impl Balance {
         self.cooldown.retain(|_, t| now < *t);
     }
 
+    fn rejected(&mut self, trial: &Trial, now: Instant, reason: &'static str) {
+        self.failures.insert((trial.peer, trial.relay), now);
+        self.notices.push_back(
+            Event::detail(
+                "network.relay_trial_failed",
+                "Keeping the existing relay route.",
+            )
+            .reference("peer", trial.peer)
+            .reference("relay", trial.relay)
+            .field("reason", reason),
+        );
+    }
+
     fn result(&self, trial: &Trial, now: Instant) -> Option<ConnectionId> {
         let old = self.circuits.get(&trial.old)?;
         let new = self.circuits.get(&trial.new)?;
-        let age = now.duration_since(new.opened);
-        let proven = new.delivery.is_some_and(|t| now.duration_since(t) <= GRACE);
+        let age = now.saturating_duration_since(new.opened);
+        let fresh = |t: Instant| now.saturating_duration_since(t) <= GRACE;
+        let carrying = |t: Instant| new.opened.saturating_duration_since(t) <= GRACE;
+        let receiving = old.waiting_for_piece || old.media.is_some_and(carrying);
+        let uploading = old.sent.is_some_and(carrying);
+        let proven = new.delivery.is_some_and(fresh)
+            && (!receiving || (new.media.is_some_and(fresh) && new.rate.is_some()))
+            && (!uploading || (new.sent.is_some_and(fresh) && new.requested.is_some_and(fresh)));
         if age >= GRACE
             && proven
             && new.failures == 0
+            && !new.stalled
             && let Some(ms) = new.rtt
+            && ms <= old.rtt.unwrap_or(350.).max(350.)
         {
-            let faster = match (old.rate, new.rate) {
-                (Some(a), Some(b)) => b > a * 1.25 && ms <= 350.,
-                _ => false,
-            };
-            let lower_latency = old.rtt.is_some_and(|old_ms| ms < old_ms * 0.75)
-                && new.rate.is_none_or(|r| r >= PCM_RATE);
-            let carrying_audio = old
-                .media
-                .is_some_and(|t| new.opened.saturating_duration_since(t) <= GRACE);
-            if (!carrying_audio
-                || (new.rate.is_some() && new.media.is_some_and(|t| now.duration_since(t) < GRACE)))
-                && (faster || lower_latency || old.failures >= 2)
+            let faster = matches!((old.rate, new.rate), (Some(a), Some(b)) if b > a * 1.25);
+            let comparable = (!receiving
+                || new
+                    .rate
+                    .is_some_and(|r| r >= old.rate.unwrap_or(PCM_RATE).min(PCM_RATE) * 0.9))
+                && (!uploading
+                    || new.flush_ms.unwrap_or(f64::MAX) <= old.flush_ms.unwrap_or(0.) * 1.25 + 30.);
+            let less_loaded = self.active(old.relay, now) > self.active(new.relay, now)
+                || ((old.queued() || old.inflated()) && !new.queued() && !new.inflated());
+            let latency = old.rtt.is_some_and(|old_ms| ms < old_ms * 0.75);
+            if faster
+                || (comparable && (less_loaded || latency))
+                || old.failures >= 2
+                || old.stalled
             {
                 return Some(trial.old);
             }
         }
-        (age >= Duration::from_secs(25)).then_some(trial.new)
+        (age >= TRIAL_TIMEOUT).then_some(trial.new)
     }
 }
 
 impl Network {
+    pub(in crate::backend) fn remember_circuits(&mut self, peer: PeerId, addresses: &[Multiaddr]) {
+        // Registration replies can arrive after the first dial has started.
+        // Retain only bounded, short-lived circuit options for later trials.
+        if self.balance.discovered.len() >= directory::MAX_PEERS
+            && !self.balance.discovered.contains_key(&peer)
+        {
+            return;
+        }
+        for address in addresses.iter().filter(|a| is_relay_address(a)) {
+            let candidates = self.balance.discovered.entry(peer).or_default();
+            if let Some((at, _)) = candidates.iter_mut().find(|(_, a)| a == address) {
+                *at = Instant::now();
+            } else if candidates.len() < 8 {
+                candidates.push((Instant::now(), address.clone()));
+            }
+        }
+    }
+
+    pub(super) fn discovered_circuits(&self, peer: PeerId) -> impl Iterator<Item = Multiaddr> + '_ {
+        self.balance
+            .discovered
+            .get(&peer)
+            .into_iter()
+            .flatten()
+            .map(|(_, addr)| addr.clone())
+    }
+
     pub(in crate::backend) fn observe_endpoint(
         &mut self,
         id: ConnectionId,
         peer: PeerId,
         endpoint: &libp2p::core::ConnectedPoint,
     ) -> Option<PeerId> {
-        self.balance.fallback.remove(&id);
-        let address = match endpoint {
-            libp2p::core::ConnectedPoint::Dialer { address, .. } => address,
-            libp2p::core::ConnectedPoint::Listener { local_addr, .. } => local_addr,
-        };
-        let relay = relay_id(address)?;
+        self.balance.pending.remove(&id);
+        let relay = endpoint_relay(endpoint)?;
         self.balance.opened(id, peer, relay, Instant::now());
         Some(relay)
     }
@@ -285,49 +479,103 @@ impl Network {
         self.balance.failed(id);
     }
 
+    // Outgoing media is scheduled per peer, independently of other peers'
+    // request IDs. "Have" advertisements must not consume trial turns.
+    pub(super) fn media_connection(
+        &mut self,
+        peer: PeerId,
+        avoid: Option<ConnectionId>,
+        piece: bool,
+    ) -> Option<ConnectionId> {
+        let direct = !self.degraded(&peer);
+        let id = self
+            .routes
+            .get(&peer)?
+            .iter()
+            .filter(|(id, _)| Some(**id) != avoid)
+            .min_by_key(|(id, (is_direct, _))| {
+                let (stalled, last) = self
+                    .balance
+                    .circuits
+                    .get(id)
+                    .map_or((false, 0), |c| (c.stalled, c.scheduled));
+                (*is_direct != direct, stalled, last, **id)
+            })
+            .map(|(&id, _)| id)?;
+        if piece && let Some(c) = self.balance.circuits.get_mut(&id) {
+            self.balance.sequence += 1;
+            c.scheduled = self.balance.sequence;
+        }
+        Some(id)
+    }
+
     pub(in crate::backend) fn dial_ranked(
         &mut self,
         peer: PeerId,
         mut addresses: Vec<Multiaddr>,
         condition: PeerCondition,
     ) -> Result<(), libp2p::swarm::DialError> {
+        if addresses.iter().any(is_relay_address) {
+            addresses.extend(self.circuit_options(peer));
+        }
+        let mut seen = HashSet::new();
+        addresses.retain(|a| seen.insert(a.clone()));
         self.balance
             .rank(*self.local_peer_id(), peer, &mut addresses, Instant::now());
-        let direct = addresses
+        self.dial_next(peer, addresses, condition)
+    }
+
+    pub(super) fn dial_next(
+        &mut self,
+        peer: PeerId,
+        mut addresses: Vec<Multiaddr>,
+        condition: PeerCondition,
+    ) -> Result<(), libp2p::swarm::DialError> {
+        // Keep the original ranking on retries. Never reintroduce a failed
+        // address, or open multiple competing circuits for the same peer.
+        let pending = addresses
             .iter()
-            .take_while(|a| !is_relay_address(a))
-            .count();
-        let mut opts = DialOpts::peer_id(peer).condition(condition);
-        // Race direct transports normally. Don't race every circuit and undo
-        // the weighting. Keep all other relays for an immediate failed-dial retry.
-        let fallback = if direct == 0 {
-            opts = opts.override_dial_concurrency_factor(std::num::NonZeroU8::MIN);
-            Vec::new()
-        } else if addresses.len() > direct + 1 {
-            addresses.split_off(direct + 1)
-        } else {
-            Vec::new()
-        };
-        let dial = opts.addresses(addresses).build();
+            .position(is_relay_address)
+            .and_then(|index| {
+                let relay = relay_id(&addresses[index])?;
+                Some(PendingDial {
+                    peer,
+                    relay,
+                    remaining: addresses.split_off(index + 1),
+                    condition,
+                })
+            });
+        let dial = DialOpts::peer_id(peer)
+            .condition(condition)
+            .addresses(addresses)
+            .build();
         let id = dial.connection_id();
         self.dial(dial)?;
-        if !fallback.is_empty() {
-            self.balance.fallback.insert(id, (peer, fallback));
+        if let Some(p) = pending {
+            self.balance.notices.push_back(
+                Event::detail(
+                    "network.relay_selected",
+                    "Selected a relay for a peer dial.",
+                )
+                .reference("peer", peer)
+                .reference("relay", p.relay),
+            );
+            self.balance.pending.insert(id, p);
         }
         Ok(())
     }
 
     pub(in crate::backend) fn retry_relay(&mut self, id: ConnectionId) -> bool {
-        if let Some((peer, addresses)) = self.balance.fallback.remove(&id) {
-            return self
-                .dial_ranked(peer, addresses, PeerCondition::DisconnectedAndNotDialing)
-                .is_ok();
+        if let Some(p) = self.balance.pending.remove(&id) {
+            self.balance
+                .failures
+                .insert((p.peer, p.relay), Instant::now());
+            return !p.remaining.is_empty()
+                && self.dial_next(p.peer, p.remaining, p.condition).is_ok();
         }
         if self.balance.trial.as_ref().is_some_and(|t| t.new == id) {
             let t = self.balance.trial.take().unwrap();
-            self.balance
-                .failures
-                .insert((t.peer, t.relay), Instant::now());
+            self.balance.rejected(&t, Instant::now(), "dial");
             return true;
         }
         false
@@ -335,13 +583,25 @@ impl Network {
 
     pub(super) async fn balance_relays(&mut self, now: Instant, ui: &mpsc::Sender<UiEvent>) {
         self.balance.expire(now);
+        while let Some(event) = self.balance.notices.pop_front() {
+            send_status(ui, event).await;
+        }
+        for (&id, c) in &mut self.balance.circuits {
+            let (count, oldest, receiving) = self.media.outstanding(id);
+            c.waiting_for_piece = receiving;
+            c.outstanding = count;
+            let age = oldest
+                .map(|t| now.saturating_duration_since(t))
+                .unwrap_or_default();
+            c.backlog = count >= 4 && age >= Duration::from_millis(300);
+            c.stalled = age >= Duration::from_secs(2);
+        }
         if let Some(t) = &self.balance.trial {
             let close = if self
                 .routes
                 .get(&t.peer)
                 .is_some_and(|links| links.len() > 2)
             {
-                // A direct promotion or a concurrent trial takes precedence.
                 t.new
             } else if let Some(close) = self.balance.result(t, now) {
                 close
@@ -350,6 +610,9 @@ impl Network {
             };
             let t = self.balance.trial.take().unwrap();
             if self.close_connection(close) && close == t.old {
+                self.balance
+                    .cooldown
+                    .insert(t.peer, now + Duration::from_secs(120));
                 send_status(
                     ui,
                     Event::info(
@@ -360,41 +623,62 @@ impl Network {
                     .reference("relay", t.relay),
                 )
                 .await;
+            } else {
+                self.balance.rejected(&t, now, "inconclusive");
             }
             return;
         }
-        if self
-            .network_info()
-            .connection_counters()
-            .num_pending_outgoing()
-            != 0
-        {
-            return;
-        }
-        for (&old, c) in &self.balance.circuits {
-            let peer = c.peer;
-            if now.duration_since(c.opened) < GRACE
-                || self.balance.cooldown.contains_key(&peer)
-                || !self
-                    .routes
-                    .get(&peer)
-                    .is_some_and(|r| r.len() == 1 && r.contains_key(&old))
-            {
-                continue;
-            }
-            // A receiver can react to slow audio. For RTT alone only one end probes.
-            let slow =
-                c.slow_windows >= 2 && c.media.is_some_and(|t| now.duration_since(t) < GRACE);
-            if !slow
-                && c.failures < 2
-                && !(*self.local_peer_id() < peer && c.rtt.is_some_and(|ms| ms > 300.))
-            {
-                continue;
-            }
+        let mut candidates = self
+            .balance
+            .circuits
+            .iter()
+            .filter_map(|(&id, c)| {
+                if now.saturating_duration_since(c.opened) < GRACE
+                    || self.balance.cooldown.contains_key(&c.peer)
+                    || self.balance.pending.values().any(|p| p.peer == c.peer)
+                    || !self
+                        .routes
+                        .get(&c.peer)
+                        .is_some_and(|r| r.len() == 1 && r.contains_key(&id))
+                {
+                    return None;
+                }
+                let reason = if c.failures >= 2 {
+                    "failures"
+                } else if c.stalled {
+                    "stalled"
+                } else if c.active(now) && c.slow_windows >= 2 {
+                    "slow"
+                } else if c.active(now) && c.queued() {
+                    "queue"
+                } else if (c.active(now) && c.inflated())
+                    || (*self.local_peer_id() < c.peer && c.rtt.is_some_and(|ms| ms > 300.))
+                {
+                    "latency"
+                } else if c.active(now) && self.balance.active(c.relay, now) > 1 {
+                    "concentrated"
+                } else {
+                    return None;
+                };
+                Some((
+                    reason == "concentrated",
+                    !c.stalled,
+                    id,
+                    c.peer,
+                    c.relay,
+                    reason,
+                ))
+            })
+            .collect::<Vec<_>>();
+        candidates.sort_unstable();
+        for (spread, _, old, peer, current, reason) in candidates {
             let Some((address, relay)) = self.circuit_addresses(peer).into_iter().find_map(|a| {
                 let relay = relay_id(&a)?;
-                (relay != c.relay && !self.balance.failures.contains_key(&(peer, relay)))
-                    .then_some((a, relay))
+                (relay != current
+                    && !self.balance.failures.contains_key(&(peer, relay))
+                    && (!spread
+                        || self.balance.active(relay, now) + 1 < self.balance.active(current, now)))
+                .then_some((a, relay))
             }) else {
                 continue;
             };
@@ -402,17 +686,26 @@ impl Network {
                 .condition(PeerCondition::Always)
                 .addresses(vec![address])
                 .build();
-            let new = dial.connection_id();
-            self.balance
-                .cooldown
-                .insert(peer, now + Duration::from_secs(120));
+            let trial = Trial {
+                peer,
+                relay,
+                old,
+                new: dial.connection_id(),
+            };
+            self.balance.notices.push_back(
+                Event::detail(
+                    "network.relay_trial",
+                    "Checking another relay for a busy or unhealthy route.",
+                )
+                .reference("peer", peer)
+                .reference("relay", relay)
+                .reference("previous", current)
+                .field("reason", reason),
+            );
             if self.dial(dial).is_ok() {
-                self.balance.trial = Some(Trial {
-                    peer,
-                    relay,
-                    old,
-                    new,
-                });
+                self.balance.trial = Some(trial);
+            } else {
+                self.balance.rejected(&trial, now, "dial");
             }
             break;
         }
@@ -454,13 +747,152 @@ mod tests {
         };
         let cold = winners(&balance);
         assert!((25..75).contains(&cold));
-        balance.recent.insert(b, (now, PCM_RATE / 5.));
+        balance.recent.insert(a, (now, PCM_RATE * 5.));
         assert!(winners(&balance) > cold);
         balance.recent.clear();
         balance.control.insert(a, (now, 400.));
         assert!(winners(&balance) < cold);
         balance.expire(now + FRESH);
         assert_eq!(winners(&balance), cold);
+    }
+
+    #[test]
+    fn simultaneous_cold_dials_spread_across_similar_latency_relays() {
+        let mut balance = Balance::default();
+        let now = Instant::now();
+        let local = id(1);
+        let relays = [id(2), id(3), id(4)];
+        let mut chosen = HashSet::new();
+        for (i, relay) in relays.iter().enumerate() {
+            balance.control.insert(*relay, (now, 45. + i as f64));
+        }
+        for i in 5..8 {
+            let peer = id(i);
+            let mut addresses = relays.map(|r| circuit(r, peer));
+            balance.rank(local, peer, &mut addresses, now);
+            let relay = relay_id(&addresses[0]).unwrap();
+            assert!(chosen.insert(relay));
+            balance.pending.insert(
+                ConnectionId::new_unchecked(i as usize),
+                PendingDial {
+                    peer,
+                    relay,
+                    remaining: vec![],
+                    condition: PeerCondition::DisconnectedAndNotDialing,
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn verified_rates_distinguish_three_twelve_and_two_hundred_mbps() {
+        let mut b = Balance::default();
+        let start = Instant::now();
+        let now = start + Duration::from_secs(1);
+        let relays = [id(1), id(2), id(3)];
+        for (i, mbps) in [3, 12, 200].into_iter().enumerate() {
+            let connection = ConnectionId::new_unchecked(i);
+            b.opened(connection, id(10 + i as u8), relays[i], start);
+            b.control.insert(relays[i], (now, 50. + i as f64));
+            b.media(connection, start, mbps * 125000, now);
+            assert_eq!(b.capacity(relays[i], now), (mbps * 125000) as f64);
+        }
+        let rank = |b: &Balance| {
+            let mut addrs = relays.map(|r| circuit(r, id(8)));
+            b.rank(id(7), id(8), &mut addrs, now);
+            addrs.map(|a| relay_id(&a).unwrap())
+        };
+        assert_eq!(rank(&b), [relays[2], relays[1], relays[0]]);
+        b.load(
+            relays[2],
+            &crate::core::TrafficRates {
+                tx: 25_000_000,
+                ..Default::default()
+            },
+        );
+        assert_eq!(rank(&b)[0], relays[1]);
+        b.load(relays[2], &Default::default());
+        assert_eq!(rank(&b)[0], relays[2]);
+        let late = now + Duration::from_secs(20);
+        b.media(
+            ConnectionId::new_unchecked(2),
+            late,
+            8192,
+            late + Duration::from_secs(1),
+        );
+        assert!(b.capacity(relays[2], late + Duration::from_secs(1)) > 10_000_000.);
+        b.expire(now + FRESH);
+        assert_eq!(b.capacity(relays[2], now + FRESH), PCM_RATE);
+    }
+
+    #[test]
+    fn learns_aggregate_capacity_only_from_verified_pieces() {
+        let mut b = Balance::default();
+        let start = Instant::now();
+        let at = start + Duration::from_secs(1);
+        let relay = id(4);
+        for i in 1..=2 {
+            let connection = ConnectionId::new_unchecked(i);
+            b.opened(connection, id(i as u8), relay, start);
+            b.media(connection, start, 150000, at);
+        }
+        b.load(
+            relay,
+            &crate::core::TrafficRates {
+                rx: 9_000_000,
+                ..Default::default()
+            },
+        );
+        b.sample_verified(at, at - start);
+        assert_eq!(b.capacity(relay, at), 300000.);
+        assert!(b.verified.is_empty());
+    }
+
+    #[test]
+    fn upload_concentration_needs_bidirectional_proof_and_a_healthy_candidate() {
+        let mut b = Balance::default();
+        let start = Instant::now();
+        let (a, other, candidate) = (
+            ConnectionId::new_unchecked(1),
+            ConnectionId::new_unchecked(2),
+            ConnectionId::new_unchecked(3),
+        );
+        let t = Trial {
+            peer: id(1),
+            relay: id(4),
+            old: a,
+            new: candidate,
+        };
+        b.opened(a, t.peer, id(3), start);
+        b.opened(other, id(2), id(3), start);
+        b.opened(candidate, t.peer, t.relay, start);
+        let at = start + GRACE;
+        for c in [a, other, candidate] {
+            b.ping(
+                c,
+                b.circuits[&c].peer,
+                false,
+                Some(Duration::from_millis(75)),
+            );
+            b.requested(c, at - Duration::from_secs(1));
+            b.sent(c, at - Duration::from_millis(200), at);
+        }
+        assert!(b.recent.is_empty(), "uploads cannot prove receive capacity");
+        assert_eq!(b.result(&t, at), None);
+        b.requested(candidate, at);
+        b.circuits.get_mut(&candidate).unwrap().stalled = true;
+        assert_eq!(b.result(&t, at), None);
+        b.circuits.get_mut(&candidate).unwrap().stalled = false;
+        assert_eq!(b.result(&t, at), Some(a));
+        b.closed(other);
+        assert_eq!(b.result(&t, at), None);
+        b.circuits.get_mut(&a).unwrap().stalled = true;
+        assert_eq!(b.result(&t, at), Some(a));
+        b.rejected(&t, at, "inconclusive");
+        assert!(!b.cooldown.contains_key(&t.peer));
+        assert!(b.failures.contains_key(&(t.peer, t.relay)));
+        b.expire(at + RETRY);
+        assert!(b.failures.is_empty());
     }
 
     #[test]

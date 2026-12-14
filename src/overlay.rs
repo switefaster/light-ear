@@ -1,5 +1,7 @@
 #[path = "relay_balance.rs"]
 mod relay_balance;
+#[path = "traffic.rs"]
+pub(super) mod traffic;
 #[path = "media_transfer.rs"]
 pub(super) mod transfer;
 use super::*;
@@ -43,7 +45,7 @@ pub(super) struct Network {
     pub(super) media: transfer::Media,
     inner: libp2p::Swarm<Behaviour>,
     key: identity::Keypair,
-    received: BTreeMap<String, [u64; 2]>,
+    traffic: traffic::Meter,
     room_received: BTreeMap<String, [u64; 2]>,
     circuit_received: HashMap<PeerId, u64>,
     control_bytes: u64,
@@ -130,6 +132,7 @@ pub(super) enum Payload {
 impl Network {
     pub fn new(
         inner: libp2p::Swarm<Behaviour>,
+        traffic: traffic::Meter,
         key: identity::Keypair,
         room: Option<String>,
     ) -> Self {
@@ -139,7 +142,7 @@ impl Network {
             inner,
             key,
             room,
-            received: Default::default(),
+            traffic,
             room_received: Default::default(),
             circuit_received: Default::default(),
             control_bytes: 0,
@@ -616,6 +619,7 @@ impl Network {
         self.refresh_presence(now, &local);
         self.apply_directory(now, &local, ui).await;
         self.report_room_reachability(ui).await;
+        self.sample_traffic(now, ui);
         self.publish_metrics(now, ui).await;
         self.check_handoffs(now, &local, ui).await;
         self.try_introduction(now);
@@ -645,14 +649,11 @@ impl Network {
                         direct,
                         lanes: u8::from(self.plan.neighbors[0].contains(&id.to_string()))
                             + 2 * u8::from(self.plan.neighbors[1].contains(&id.to_string())),
-                        payload_bytes: self
-                            .received
-                            .get(&id.to_string())
-                            .copied()
-                            .unwrap_or_default(),
-                        media_rx: self.media.received(id).0,
-                        media_relay_rx: self.media.received(id).1,
-                        circuit_bytes: *self.circuit_received.get(id).unwrap_or(&0),
+                        // Retain v3 signing bytes and field order without sharing traffic.
+                        payload_bytes: [0; 2],
+                        media_rx: 0,
+                        media_relay_rx: 0,
+                        circuit_bytes: 0,
                         degraded: self.degraded(id),
                         rtt_ms: links
                             .values()
@@ -994,18 +995,18 @@ impl Network {
             }
         }
     }
-    fn circuit_addresses(&self, peer: PeerId) -> Vec<Multiaddr> {
+    fn circuit_options(&self, peer: PeerId) -> Vec<Multiaddr> {
         let mut addresses: Vec<_> = self
             .addresses(&peer.to_string())
             .into_iter()
             .filter(is_relay_address)
             .filter_map(|addr| normalize_peer_address(peer, addr))
+            .chain(self.discovered_circuits(peer))
             .collect();
-        let advertised = addresses.len();
         // Peers can share a relay even when its address is LAN-scoped or the
         // destination's first directory record predates its reservation.
         for (relay, reservation) in &self.reservations {
-            if *relay != peer {
+            if *relay != peer && self.inner.is_connected(relay) {
                 addresses.extend(
                     reservation
                         .endpoints
@@ -1015,14 +1016,14 @@ impl Network {
                 );
             }
         }
-        let local = *self.local_peer_id();
-        let now = Instant::now();
-        self.balance
-            .rank(local, peer, &mut addresses[..advertised], now);
-        self.balance
-            .rank(local, peer, &mut addresses[advertised..], now);
+        addresses
+    }
+    fn circuit_addresses(&self, peer: PeerId) -> Vec<Multiaddr> {
+        let mut addresses = self.circuit_options(peer);
         let mut seen = HashSet::new();
         addresses.retain(|addr| seen.insert(addr.clone()));
+        self.balance
+            .rank(*self.local_peer_id(), peer, &mut addresses, Instant::now());
         addresses
     }
     async fn repair_circuit(&mut self, now: Instant, local: &str, ui: &mpsc::Sender<UiEvent>) {
@@ -1079,17 +1080,14 @@ impl Network {
                     let addresses = self.circuit_addresses(peer);
                     (!addresses.is_empty()).then_some((retry_at, peer, addresses))
                 })
-                .min_by_key(|(last, _, _)| *last);
+                // An exited bridge can sort ahead of the listeners it connected.
+                // Give equally due repairs to remaining room members first.
+                .min_by_key(|(last, peer, _)| (*last, !members.contains(&peer.to_string())));
             if let Some((_, peer, addresses)) = candidate {
                 self.next_circuit_dial = now + Duration::from_secs(5);
                 self.circuit_retries
                     .insert(peer.to_string(), now + Duration::from_secs(15));
-                let dial = DialOpts::peer_id(peer)
-                    .override_dial_concurrency_factor(std::num::NonZeroU8::MIN)
-                    .addresses(addresses)
-                    .condition(PeerCondition::Always)
-                    .build();
-                match self.dial(dial) {
+                match self.dial_next(peer, addresses, PeerCondition::Always) {
                     Ok(()) => {
                         send_status(
                             ui,
@@ -1447,7 +1445,6 @@ impl Network {
         if matches!(accept, Accept)
             && matches!(packet.as_ref().map(|p| &p.body), Some(Payload::Room(_)))
         {
-            self.received.entry(via.to_string()).or_default()[i] += msg.data.len() as u64;
             if joined {
                 self.room_received.entry(via.to_string()).or_default()[i] += msg.data.len() as u64;
             }
