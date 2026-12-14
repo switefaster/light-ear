@@ -335,6 +335,11 @@ If an output error or device-change event arrives while no track/session is
 loaded, the backend drops the stale output handle and reopens lazily on the next
 playback prepare instead of repeatedly rebuilding an idle stream.
 
+The **Test sound** button plays two quiet notes on a separate local player.
+A worker reuses the active mixer when it matches the selected output or opens
+a temporary stream, including before connection. Testing a disconnected
+explicit selection fails without redirecting the sound to another device.
+
 When seek targets a position outside the decoded window, the player restarts the
 streaming prepare at that target and prioritizes the byte ranges requested by
 the demuxer/decoder. It must not wait for earlier sequential download progress
@@ -360,6 +365,7 @@ The frontend talks to Rust through stable Tauri commands:
 - `set_volume`
 - `list_output_devices`
 - `set_output_device`
+- `test_output_device`
 - `skip`
 - `remove_queue_item`
 - `move_queue_item`

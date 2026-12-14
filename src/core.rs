@@ -476,6 +476,7 @@ pub enum NetworkCommand {
         Option<String>,
         tokio::sync::oneshot::Sender<Result<(), String>>,
     ),
+    OutputMixerForTest(tokio::sync::oneshot::Sender<Option<crate::player::OutputMixer>>),
     Skip,
     RemoveQueueItem {
         index: usize,

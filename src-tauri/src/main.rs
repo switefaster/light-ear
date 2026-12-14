@@ -29,6 +29,7 @@ use tokio::sync::{Mutex, mpsc};
 #[derive(Default)]
 struct BackendState {
     commands: Mutex<Option<mpsc::Sender<NetworkCommand>>>,
+    output_test: Mutex<()>,
     closing: AtomicBool,
     stopped: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
 }
@@ -352,6 +353,40 @@ async fn list_output_devices(
         record(&app,Event::warn("output.enumeration_failed","Could not list local audio outputs. Refresh the list or check the system sound settings.").cause(e));
     }
     result
+}
+
+#[tauri::command]
+async fn test_output_device(
+    app: AppHandle,
+    state: State<'_, BackendState>,
+    device: Option<String>,
+) -> Result<(), String> {
+    let _guard = state
+        .output_test
+        .try_lock()
+        .map_err(|_| "A sound test is already playing.")?;
+    let commands = state.commands.lock().await.clone();
+    let active = if let Some(commands) = commands {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        commands
+            .send(NetworkCommand::OutputMixerForTest(tx))
+            .await
+            .map_err(|_| "The audio backend has stopped.")?;
+        rx.await.map_err(|_| "The audio backend has stopped.")?
+    } else {
+        None
+    };
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        light_ear::player::test_output_device(device.as_deref(), active)
+    })
+    .await
+    .map_err(|_| "Could not start the sound test.")?;
+    result.map_err(|err| {
+        let message =
+            "Could not play the test sound. Refresh the device list or select another output.";
+        record(&app, Event::warn("output.test_failed", message).cause(err));
+        message.to_string()
+    })
 }
 
 #[tauri::command]
@@ -869,6 +904,7 @@ fn main() {
             set_volume,
             list_output_devices,
             set_output_device,
+            test_output_device,
             skip,
             remove_queue_item,
             move_queue_item,

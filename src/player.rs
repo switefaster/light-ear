@@ -919,6 +919,13 @@ impl AudioPlayer {
         self.switch_output(self.preferred_device.clone(), true, now_micros)
     }
 
+    pub(crate) fn output_mixer(&self) -> OutputMixer {
+        OutputMixer {
+            device_id: self.device_watcher.known_device_id.clone(),
+            mixer: self.stream.mixer().clone(),
+        }
+    }
+
     pub(crate) fn switch_output(
         &mut self,
         device: Option<String>,
@@ -1145,6 +1152,76 @@ pub fn list_output_devices() -> Result<Vec<OutputDevice>> {
 
 fn find_device(id: &str) -> Option<cpal::Device> {
     cpal::default_host().device_by_id(&id.parse().ok()?)
+}
+
+pub struct OutputMixer {
+    device_id: Option<String>,
+    mixer: rodio::mixer::Mixer,
+}
+
+impl std::fmt::Debug for OutputMixer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutputMixer").finish_non_exhaustive()
+    }
+}
+
+/// Run on a blocking worker. Reuse the active device on systems that only
+/// allow one stream, but never send a disconnected device's test elsewhere.
+pub fn test_output_device(device: Option<&str>, active: Option<OutputMixer>) -> Result<()> {
+    if let Some(output) = active {
+        let current = match device {
+            Some(id) => {
+                anyhow::ensure!(
+                    find_device(id).is_some(),
+                    "Selected output device is no longer connected"
+                );
+                output.device_id.as_deref() == Some(id)
+            }
+            None => output.device_id == default_output_device_id(),
+        };
+        if current {
+            return play_test_sound(&output.mixer);
+        }
+    }
+
+    // Settings is available before the network and playback engine start.
+    let (tx, mut errors) = mpsc::unbounded_channel();
+    let (mut stream, _) = open_output(device, false, tx)?;
+    stream.log_on_drop(false);
+    play_test_sound(stream.mixer())?;
+    anyhow::ensure!(
+        errors.try_recv().is_err(),
+        "Audio output failed during the test"
+    );
+    Ok(())
+}
+
+fn play_test_sound(mixer: &rodio::mixer::Mixer) -> Result<()> {
+    let test = start_test_sound(mixer);
+    // A hot-unplug can stop the audio callback before the queue drains.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !test.empty() {
+        anyhow::ensure!(Instant::now() < deadline, "Audio output test timed out");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    Ok(())
+}
+
+fn start_test_sound(mixer: &rodio::mixer::Mixer) -> Player {
+    // Use a separate player so paused music stays paused and its clock,
+    // volume and playback notifications are untouched.
+    let test = Player::connect_new(mixer);
+    let duration = Duration::from_millis(420);
+    for frequency in [440.0, 660.0] {
+        test.append(
+            rodio::source::SineWave::new(frequency)
+                .take_duration(duration)
+                .fade_in(Duration::from_millis(15))
+                .fade_out(duration)
+                .amplify(0.10),
+        );
+    }
+    test
 }
 
 fn open_output(
@@ -4508,6 +4585,43 @@ pub(crate) mod tests {
             bytes.read_at(1_000, &mut buf, &DecodeToken::new()).unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn output_test_rejects_a_missing_selection_even_with_an_open_default_mixer() {
+        let player = AudioPlayer::test_mixer();
+        let error =
+            test_output_device(Some("invalid-device-id"), Some(player.output_mixer())).unwrap_err();
+        assert!(error.to_string().contains("no longer connected"));
+    }
+
+    #[test]
+    fn output_test_plays_two_soft_notes_without_resuming_paused_music() {
+        let (mixer, mut samples) = rodio::mixer::mixer(
+            NonZeroU16::new(1).unwrap(),
+            NonZeroU32::new(48_000).unwrap(),
+        );
+        let music = Player::connect_new(&mixer);
+        music.pause();
+        music.set_volume(0.5);
+        music.append(rodio::source::SineWave::new(220.0));
+        let test = start_test_sound(&mixer);
+        let audio: Vec<_> = samples.by_ref().take(48_000).collect();
+        assert_eq!(audio.len(), 48_000);
+        assert!(audio.iter().all(|v| v.abs() <= 0.101));
+        for (start, expected) in [(2400, 44), (22_560, 66)] {
+            let note = &audio[start..start + 4800];
+            assert!(note.iter().any(|v| v.abs() > 0.05));
+            let cycles = note
+                .windows(2)
+                .filter(|s| s[0] <= 0.0 && s[1] > 0.0)
+                .count();
+            assert!(cycles.abs_diff(expected) <= 1);
+        }
+        assert!(test.empty());
+        assert!(audio[43_200..].iter().all(|v| *v == 0.0));
+        assert!(music.is_paused());
+        assert_eq!(music.volume(), 0.5);
     }
 
     #[test]

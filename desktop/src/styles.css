@@ -1368,6 +1368,8 @@ h2 {
 .settings-pane form .settings-control-row { margin-top: 8px; }
 .settings-control-row select { flex: 1; min-width: 0; height: 39px; padding: 0 9px; border: 1px solid var(--line); border-radius: 6px; color: var(--ink); background: #fffdf6; font: inherit; }
 .settings-control-row .btn { padding-inline: 14px; }
+.settings-control-row .test-sound { flex: 0 0 136px; font-size: 14px; white-space: nowrap; }
+.test-sound[aria-busy="true"] { color: var(--green-dark); background: #dce9d9; }
 .unit-input { display: flex; align-items: center; gap: 6px; max-width: 160px; padding-right: 9px; border: 1px solid var(--line); border-radius: 6px; background: #fffdf6; }
 .unit-input input { border: 0; background: transparent; }
 .unit-input span, .transfer-table td { white-space: nowrap; font: 12px var(--mono); }

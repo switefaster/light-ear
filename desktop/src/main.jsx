@@ -1886,6 +1886,8 @@ async function previewInvoke(command, args = {}) {
     case "list_output_devices":
       return [{ id: "preview-speakers", name: "Speakers", is_default: true },
         { id: "preview-headphones", name: "Headphones", is_default: false }];
+    case "test_output_device":
+      throw new Error("Open the desktop app to test a playback device.");
     case "export_status_logs":
       return `preview-downloads/${args.filename || "light-ear-log.jsonl"}`;
     case "check_for_update":

@@ -946,6 +946,9 @@ async fn run_network_with_output(
                 Some(NetworkCommand::MediaUploadLimit(kib)) => {
                     swarm.media.limit = kib.clamp(1, 102400) * 1024;
                 }
+                Some(NetworkCommand::OutputMixerForTest(reply)) => {
+                    let _ = reply.send(audio_player.as_ref().map(player::AudioPlayer::output_mixer));
+                }
                 Some(NetworkCommand::SetOutputDevice(device, reply)) => {
                     let result = match output.as_mut() {
                         Some(settings) => {

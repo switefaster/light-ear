@@ -215,6 +215,7 @@ Capture on failure:
 - In Settings, search the status log and combine the severity and category filters. Toggle **Show diagnostics**. Scroll up and confirm incoming events preserve your place. Open the queue and adjust volume without adding entries.
 - Use **Open log folder** before exporting. Check that this launch already has JSONL records. Restart and verify the launch ID changes. **Export this launch** should include diagnostic records hidden by the current filter and only the selected launch.
 - With two speaker outputs connected, compare their labels in **Settings → Audio output** with the system sound settings. Check that the two outputs are distinguishable and the system-default option names the correct one.
+- Before connecting, select each output and choose **Test sound**. Listen for two rising notes on that device only. Repeat while a room track is paused and while it is playing. Check that the music keeps its volume and playback state, other listeners hear no test sound, and refreshing after unplugging the saved device disables the test.
 - Switch the playback device during a track. Verify local position and volume are preserved, other listeners continue, and the choice survives restarting the client. Disconnect the chosen device and verify the system default takes over.
 - Scroll over a node in the topology diagram. The node under the pointer should stay in place as the diagram scales. Fit network should restore the overview.
 - Use Settings → Leave room to return to the directory and join another room on the same connection.

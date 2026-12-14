@@ -214,6 +214,9 @@ Keep their real libp2p transports and run the full suite with both decoder confi
   that operation id to be accepted. This prevents old decoder windows from
   keeping seek UI and quorum state pinned to the pre-seek position.
 - Settings groups output selection, media transfer, and logs. Keep output preferences local.
+  Keep **Test sound** available before connection and during playback. Use a
+  separate local player on the selected output without changing room state.
+  A missing explicit selection must never send the test to a fallback device.
   On hotplug, reopen the selected output if present, otherwise the system default,
   and reattach the current sink when possible. The player polls the effective device id
   while active (about 1s) and idle (about 5s) to notice default-device changes

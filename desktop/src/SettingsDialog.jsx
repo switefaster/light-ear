@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { ArrowLeftRight, Headphones, LogOut, RefreshCw, ScrollText, Settings, X } from "lucide-react";
+import { ArrowLeftRight, Headphones, LogOut, RefreshCw, ScrollText, Settings, Volume2, X } from "lucide-react";
 
 const sections = [
   { id: "audio", name: "Audio output", icon: Headphones },
@@ -48,6 +48,7 @@ function AudioSettings({ invoke, running }) {
   const [refresh, setRefresh] = useState(0);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [testing, setTesting] = useState(false);
   const [error, setError] = useState("");
   useEffect(() => {
     let active = true;
@@ -73,20 +74,36 @@ function AudioSettings({ invoke, running }) {
       setSaving(false);
     }
   }
+  async function testSound() {
+    setError("");
+    setTesting(true);
+    try {
+      await invoke("test_output_device", { device: selected || null });
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setTesting(false);
+    }
+  }
+  const busy = loading || saving || testing;
   const system = devices.find(d => d.is_default);
   const missing = selected && !loading && !devices.some(d => d.id === selected);
   return <div className="settings-pane">
     <label className="field" htmlFor="output-device">Playback device</label>
     <div className="settings-control-row">
-      <select id="output-device" value={selected} onChange={e => select(e.target.value)} disabled={loading || saving}>
+      <select id="output-device" value={selected} onChange={e => select(e.target.value)} disabled={busy}>
         <option value="">System default{system ? ` · ${system.name}` : ""}</option>
         {selected && !devices.some(d => d.id === selected) && <option value={selected}>{loading ? "Loading device…" : "Saved device (disconnected)"}</option>}
         {devices.map(d => <option key={d.id} value={d.id}>{d.name}</option>)}
       </select>
       <button type="button" className="icon-button" aria-label="Refresh output devices" title="Refresh output devices"
-        disabled={loading || saving} onClick={() => setRefresh(n => n + 1)}><RefreshCw size={16} /></button>
+        disabled={busy} onClick={() => setRefresh(n => n + 1)}><RefreshCw size={16} /></button>
+      <button type="button" className="btn subtle test-sound" onClick={testSound}
+        disabled={busy || !!missing} aria-busy={testing} title="Play two soft tones on the selected output">
+        <Volume2 size={16} aria-hidden="true" /><span aria-live="polite">{testing ? "Playing…" : "Test sound"}</span>
+      </button>
     </div>
-    <p className="setting-note">{missing ? "Playback follows the system default until this device reconnects." :
+    <p className="setting-note">{missing ? "Playback uses the system default. Reconnect the saved device and refresh the list to test it." :
       selected ? "If this device disconnects, playback follows the system default." : "Playback follows changes to your system’s default output."}</p>
     {error && <p role="alert" className="setting-error">{error}</p>}
   </div>;
