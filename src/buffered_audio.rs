@@ -5,32 +5,58 @@ use crate::local_audio::{AudioInfo, Descriptor, Hash, Piece};
 use libp2p::identity;
 use sha2::{Digest, Sha256};
 
-pub(crate) const FORMAT: &str = "bilibili-pcm-v1";
+const BILIBILI: &str = "bilibili-pcm-v1";
+const NETEASE: &str = "netease-pcm-v1";
 pub(crate) const RATE: u32 = 48_000;
 pub(crate) const SLICE_MS: u64 = 250;
 pub(crate) const FRAMES_PER_MS: u64 = RATE as u64 / 1000;
 pub(crate) const BYTES_PER_MS: u64 = FRAMES_PER_MS * 4; // Stereo PCM16.
 
-fn root(room: &str, id: &str, duration: u64) -> Hash {
-    Sha256::new()
-        .chain_update(b"light-ear/bilibili-pcm/1\0")
-        .chain_update((room.len() as u64).to_be_bytes())
-        .chain_update(room)
-        .chain_update(duration.to_be_bytes())
-        .chain_update(id)
-        .finalize()
-        .into()
+pub(crate) fn is_buffered_format(format: &str) -> bool {
+    matches!(format, BILIBILI | NETEASE)
+}
+
+// Only the shared identity is eligible. A listener's resolved CDN URL stays local.
+pub(crate) fn format_for(track: &PlaybackTrack) -> Option<&'static str> {
+    if track.local_audio.is_some() || track.duration_ms == 0 {
+        return None;
+    }
+    match track.source_kind.as_str() {
+        "bilibili" if valid_bilibili_id(&track.track_id) => Some(BILIBILI),
+        "netease" if crate::netease::valid_shared_track(track) => Some(NETEASE),
+        _ => None,
+    }
+}
+
+fn root(format: &str, room: &str, id: &str, duration: u64) -> Option<Hash> {
+    // Preserve the original Bilibili hash domain for mixed-version rooms.
+    let domain: &[u8] = match format {
+        BILIBILI if valid_bilibili_id(id) => b"light-ear/bilibili-pcm/1\0",
+        NETEASE if crate::netease::song_id_from_track_id(id).is_some() => {
+            b"light-ear/netease-pcm/1\0"
+        }
+        _ => return None,
+    };
+    Some(
+        Sha256::new()
+            .chain_update(domain)
+            .chain_update((room.len() as u64).to_be_bytes())
+            .chain_update(room)
+            .chain_update(duration.to_be_bytes())
+            .chain_update(id)
+            .finalize()
+            .into(),
+    )
 }
 
 pub(crate) fn reference(room: &str, track: &PlaybackTrack) -> Option<Hash> {
     if let Some(d) = &track.local_audio {
         return (d.info.room == room).then_some(d.info.root);
     }
-    (track.source_kind == "bilibili" && valid_id(&track.track_id) && track.duration_ms > 0)
-        .then(|| root(room, &track.track_id, track.duration_ms))
+    root(format_for(track)?, room, &track.track_id, track.duration_ms)
 }
 
-fn valid_id(id: &str) -> bool {
+fn valid_bilibili_id(id: &str) -> bool {
     let mut parts = id.split(':');
     parts.next() == Some("bilibili")
         && parts.next().is_some_and(|s| {
@@ -49,16 +75,14 @@ pub(crate) fn request(
     track: &PlaybackTrack,
     key: &identity::Keypair,
 ) -> Option<Descriptor> {
-    if track.local_audio.is_some() {
-        return None;
-    }
+    let format = format_for(track)?;
     let info = AudioInfo {
-        root: reference(room, track)?,
+        root: root(format, room, &track.track_id, track.duration_ms)?,
         room: room.into(),
         owner: key.public().to_peer_id().to_string(),
         title: track.title.clone(),
         buffered_track: Some(track.track_id.clone()),
-        format: FORMAT.into(),
+        format: format.into(),
         duration_ms: track.duration_ms,
         sample_rate: RATE,
         length: track.duration_ms.checked_mul(BYTES_PER_MS)?,
@@ -68,9 +92,10 @@ pub(crate) fn request(
 }
 
 pub(crate) fn valid_info(i: &AudioInfo) -> bool {
-    i.buffered_track
-        .as_ref()
-        .is_some_and(|id| valid_id(id) && i.root == root(&i.room, id, i.duration_ms))
+    let Some(id) = i.buffered_track.as_deref() else {
+        return false;
+    };
+    root(&i.format, &i.room, id, i.duration_ms) == Some(i.root)
         && i.sample_rate == RATE
         && i.seek_points.is_empty()
         && i.duration_ms.checked_mul(BYTES_PER_MS) == Some(i.length)

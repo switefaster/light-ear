@@ -61,7 +61,7 @@ impl Descriptor {
         })
     }
     pub(crate) fn buffered(&self) -> bool {
-        self.info.format == crate::buffered_audio::FORMAT
+        crate::buffered_audio::is_buffered_format(&self.info.format)
     }
     fn signing_bytes(info: &AudioInfo) -> Vec<u8> {
         let mut bytes = b"light-ear.local-audio/1\0".to_vec();

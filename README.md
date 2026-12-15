@@ -119,7 +119,7 @@ Vote Yes/No                     Respond to the active vote
 
 The desktop queue form only appends. Reordering is handled by move votes.
 
-In **Queue**, select **NetEase Music**, paste a song ID such as `420664` or a NetEase song link, and choose **Add**. The queue shows the title and artists. Each listener streams the public MP3 from NetEase. Playback availability depends on the listener’s region and the song’s licensing.
+In **Queue**, select **NetEase Music**, paste a song ID such as `420664` or a NetEase song link, and choose **Add**. The queue shows the title and artists. Each listener first tries to stream the public MP3 from NetEase. Playback availability depends on the listener’s region and the song’s licensing.
 
 ## Names
 
@@ -144,7 +144,9 @@ Choose **Add local audio** in the queue to share MP3, FLAC, PCM WAV, or AAC in M
 
 Hover over a clipped title in the player or queue to read it in full. A popup confirms when a song enters the queue or explains why it could not be added. Playback failures appear as red dividers in your chat view for the current room.
 
-For Bilibili songs, each listener normally resolves the queued part and buffers audio directly from Bilibili. The player can retry a failed download on another server for the same stream. If the opening still fails or Bilibili returns HTTP 412, the listener can request the playback window from room members who already buffered it. This works across room forwarding paths and uses the media upload limit in Settings. Peer audio uses about 188 KiB/s per distinct stream. If nobody has the requested passage, the listener reports that it is waiting for a source. The usual 12-second readiness window and room majority still govern playback.
+If a Bilibili or NetEase Music track fails to open, the listener can request audio from room members who have already buffered it. This also works when the person who queued the track cannot download it. Both sides need a client that supports peer audio for that service. Bilibili can also retry another server for the same stream.
+
+Peer audio uses the media upload limit in Settings and needs about 188 KiB/s per distinct stream. If nobody has the requested passage, the listener reports that it is waiting for a source. The usual 12-second readiness window and room majority still govern playback.
 
 The resolver first prefers DASH audio and falls back to single-file `durl` media when needed. If WBI playurl returns HTTP 412, or a successful playurl response has no usable media URL, the backend tries the legacy playurl endpoint before reporting failure.
 

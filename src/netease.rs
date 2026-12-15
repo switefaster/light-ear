@@ -87,9 +87,15 @@ async fn input_id(client: &Client, input: &str) -> Result<NonZeroU64> {
 }
 
 pub(crate) fn track_song_id(track: &PlaybackTrack) -> Option<NonZeroU64> {
-    let value = track.track_id.strip_prefix("netease:")?;
-    let id = numeric_id(value)?;
-    (track.source_kind == "netease" && !value.starts_with('0')).then_some(id)
+    if track.source_kind != "netease" {
+        return None;
+    }
+    song_id_from_track_id(&track.track_id)
+}
+
+pub(crate) fn song_id_from_track_id(track_id: &str) -> Option<NonZeroU64> {
+    let value = track_id.strip_prefix("netease:")?;
+    numeric_id(value).filter(|_| !value.starts_with('0'))
 }
 
 fn media_url(id: NonZeroU64) -> String {
@@ -225,6 +231,22 @@ pub(crate) async fn playable_track(
     playable.audio_url = cdn_url(location)?.to_string();
     playable.referer = HOME.into();
     Ok(playable)
+}
+
+#[cfg(test)]
+pub(crate) fn test_track(duration_ms: u64) -> PlaybackTrack {
+    SongDetail {
+        code: 200,
+        songs: vec![Song {
+            id: 42,
+            name: "Example".into(),
+            duration: duration_ms,
+            fee: Some(0),
+            artists: vec![],
+        }],
+    }
+    .into_track(NonZeroU64::new(42).unwrap())
+    .unwrap()
 }
 
 #[cfg(test)]

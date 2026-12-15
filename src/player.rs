@@ -686,8 +686,11 @@ impl AudioPlayer {
                 if download_fail_bytes.is_canceled() {
                     return;
                 }
-                let limited = crate::bilibili::is_http_precondition_failed(&err);
-                if (limited || err.downcast_ref::<media_cache::MediaRangeError>().is_some())
+                let limited = download_track.source_kind == "bilibili"
+                    && crate::bilibili::is_http_precondition_failed(&err);
+                if (download_track.source_kind == "netease"
+                    || limited
+                    || err.downcast_ref::<media_cache::MediaRangeError>().is_some())
                     && let Some(source) = peer_input
                     && download_fail_bytes.use_peers_before_decode(source)
                 {
@@ -696,14 +699,7 @@ impl AudioPlayer {
                         download_operation_id.as_deref(),
                         &download_session_id,
                         &download_track.track_id,
-                        crate::diagnostics::Event::warn(
-                            "media.bilibili_blocked",
-                            if limited {
-                                "Bilibili access is limited after HTTP 412. Looking for buffered audio from room members."
-                            } else {
-                                "Bilibili audio could not be downloaded. Looking for buffered audio from room members."
-                            },
-                        ),
+                        room_audio::opening_failed(&download_track, limited),
                     );
                     return;
                 }

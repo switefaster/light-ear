@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     buffered_audio as audio,
+    diagnostics::Event,
     local_audio::{Client, Descriptor, Piece},
 };
 use libp2p::identity;
@@ -64,6 +65,23 @@ pub(super) struct Opening {
     pub(super) request: Descriptor,
 }
 
+pub(super) fn opening_failed(track: &PlaybackTrack, limited: bool) -> Event {
+    if track.source_kind == "netease" {
+        return Event::warn(
+            "media.netease_blocked",
+            "This device could not open NetEase Music audio. Looking for buffered audio from room members.",
+        );
+    }
+    Event::warn(
+        "media.bilibili_blocked",
+        if limited {
+            "Bilibili access is limited after HTTP 412. Looking for buffered audio from room members."
+        } else {
+            "This device could not open Bilibili audio. Looking for buffered audio from room members."
+        },
+    )
+}
+
 impl AudioPlayer {
     pub(super) fn drain_room_opening(&mut self, events: &mut Vec<AudioPlayerEvent>) {
         let Some(session) = &mut self.streaming else {
@@ -106,10 +124,7 @@ impl AudioPlayer {
                     operation_id: operation_id.clone(),
                     session_id: session_id.clone(),
                     track_id: track_id.clone(),
-                    event: crate::diagnostics::Event::warn(
-                        "media.bilibili_blocked",
-                        "This device could not open Bilibili audio. Looking for buffered audio from room members.",
-                    ).cause(error),
+                    event: opening_failed(&session.track, false).cause(error),
                 });
                 break;
             }
@@ -119,8 +134,7 @@ impl AudioPlayer {
 
     pub(crate) fn buffered_source(&self, d: &Descriptor) -> Option<BufferedSource> {
         let s = self.streaming.as_ref()?;
-        (d.buffered()
-            && s.track.source_kind == "bilibili"
+        (audio::format_for(&s.track) == Some(d.info.format.as_str())
             && d.info.buffered_track.as_deref() == Some(s.track_id.as_str())
             && s.duration_ms == d.info.duration_ms)
             .then(|| BufferedSource(s.pcm.clone()))
@@ -229,11 +243,19 @@ pub(super) fn receive(
                     progress.operation,
                     progress.session,
                     &progress.track.track_id,
-                    crate::diagnostics::Event::info(
-                        "media.bilibili_peer_audio",
-                        "Receiving buffered Bilibili audio from room members.",
-                    )
-                    .recovers("media.bilibili_blocked"),
+                    if progress.track.source_kind == "netease" {
+                        Event::info(
+                            "media.netease_peer_audio",
+                            "Receiving buffered NetEase Music audio from room members.",
+                        )
+                        .recovers("media.netease_blocked")
+                    } else {
+                        Event::info(
+                            "media.bilibili_peer_audio",
+                            "Receiving buffered Bilibili audio from room members.",
+                        )
+                        .recovers("media.bilibili_blocked")
+                    },
                 );
             }
             let samples: Vec<_> = piece
@@ -269,6 +291,47 @@ mod tests {
             local_audio: None,
         }
     }
+
+    #[test]
+    fn netease_slices_require_a_canonical_song_and_matching_room_format_and_duration() {
+        let key = identity::Keypair::generate_ed25519();
+        let mut song = crate::netease::test_track(120_000);
+        let d = audio::request("music", &song, &key).unwrap();
+        assert!(d.valid("music") && d.buffered());
+        assert_eq!(d.info.buffered_track.as_deref(), Some("netease:42"));
+        assert_eq!(audio::reference("music", &song), Some(d.info.root));
+        assert!(!crate::local_audio::valid_track(&d.track(), "music", None));
+        let piece = audio::sign(&d, 0, vec![1; d.piece_len(0).unwrap() as usize], &key).unwrap();
+        assert!(piece.valid(&d, 0));
+        assert!(!piece.valid(&audio::request("other", &song, &key).unwrap(), 0));
+        song.duration_ms += 1;
+        assert!(!piece.valid(&audio::request("music", &song, &key).unwrap(), 0));
+
+        let mut wrong_format = d.info.clone();
+        wrong_format.format = audio::request("music", &track(), &key).unwrap().info.format;
+        assert!(
+            !Descriptor::signed(wrong_format, &key)
+                .unwrap()
+                .valid("music")
+        );
+        for id in [
+            "netease:0",
+            "netease:042",
+            "netease:42:1",
+            "netease:+42",
+            "netease:43",
+        ] {
+            let mut wrong_id = d.info.clone();
+            wrong_id.buffered_track = Some(id.into());
+            assert!(!Descriptor::signed(wrong_id, &key).unwrap().valid("music"));
+            song.track_id = id.into();
+            assert!(audio::request("music", &song, &key).is_none());
+        }
+        song.track_id = "netease:42".into();
+        song.audio_url = "https://example.test/temporary.mp3".into();
+        assert!(audio::request("music", &song, &key).is_none());
+    }
+
     #[test]
     fn buffered_slices_bind_room_track_time_and_contents() {
         let requester = identity::Keypair::generate_ed25519();
@@ -321,7 +384,23 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn exhausted_opening_range_requests_use_signed_room_audio() {
-        let song = track();
+        let failure = anyhow::Error::new(media_cache::MediaRangeError::UnsupportedRange {
+            range: "bytes=0-0".into(),
+        })
+        .context("failed to probe media range");
+        check_early_fallback(track(), failure).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn netease_redirect_failure_uses_signed_room_audio_before_decode() {
+        check_early_fallback(
+            crate::netease::test_track(120_000),
+            anyhow!("no CDN redirect"),
+        )
+        .await;
+    }
+
+    async fn check_early_fallback(song: PlaybackTrack, failure: anyhow::Error) {
         let d = audio::request("music", &song, &identity::Keypair::generate_ed25519()).unwrap();
         let (tx, mut needs) = mpsc::channel(8);
         let mut player = AudioPlayer::test_mixer();
@@ -329,10 +408,6 @@ mod tests {
             tx,
             wake: Default::default(),
         });
-        let failure = anyhow::Error::new(media_cache::MediaRangeError::UnsupportedRange {
-            range: "bytes=0-0".into(),
-        })
-        .context("failed to probe media range");
         player
             .prepare_resolved_stream(
                 &reqwest::Client::new(),
@@ -355,7 +430,11 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn invalid_opening_is_replaced_once_without_leaking_worker_failures() {
-        let song = track();
+        check_invalid_opening(track(), "media.bilibili_blocked").await;
+        check_invalid_opening(crate::netease::test_track(120_000), "media.netease_blocked").await;
+    }
+
+    async fn check_invalid_opening(song: PlaybackTrack, blocked: &str) {
         let request =
             audio::request("music", &song, &identity::Keypair::generate_ed25519()).unwrap();
         let (tx, mut needs) = mpsc::channel(8);
@@ -389,9 +468,7 @@ mod tests {
             loop {
                 for event in player.drain_events() {
                     match event {
-                        AudioPlayerEvent::DownloadStatus { event, .. }
-                            if event.code == "media.bilibili_blocked" =>
-                        {
+                        AudioPlayerEvent::DownloadStatus { event, .. } if event.code == blocked => {
                             attempts += 1
                         }
                         AudioPlayerEvent::Failed { error, .. } => panic!("{error}"),

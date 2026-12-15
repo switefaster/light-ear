@@ -149,7 +149,7 @@ enum FinishedPlaybackRole {
 struct LocalMediaResolver {
     netease_http: reqwest::Client,
     #[cfg(test)]
-    test_view_url: Option<String>,
+    test_media_url: Option<String>,
     pieces: Option<crate::local_audio::Client>,
     room_identity: Option<(String, libp2p::identity::Keypair)>,
     has_room_peers: bool,
@@ -162,7 +162,7 @@ impl LocalMediaResolver {
         Ok(Self {
             netease_http: netease::client()?,
             #[cfg(test)]
-            test_view_url: None,
+            test_media_url: None,
             pieces: None,
             room_identity: None,
             has_room_peers: false,
@@ -224,6 +224,13 @@ impl LocalMediaResolver {
         track: &PlaybackTrack,
     ) -> Result<PlaybackTrack> {
         if track.source_kind == "netease" {
+            #[cfg(test)]
+            if let Some(url) = &self.test_media_url {
+                // Stand in for the per-listener CDN redirect, never the shared URL.
+                let mut playable = track.clone();
+                playable.audio_url = url.clone();
+                return Ok(playable);
+            }
             return netease::playable_track(&self.netease_http, track).await;
         }
         let Some(key) = local_media_key(track) else {
@@ -266,7 +273,7 @@ impl LocalMediaResolver {
         }
         let lookup = async {
             #[cfg(test)]
-            if let Some(url) = &self.test_view_url {
+            if let Some(url) = &self.test_media_url {
                 return bilibili::resolve_track_from_view(
                     client,
                     bvid,
@@ -835,8 +842,8 @@ async fn run_network_with_output(
                 #[cfg(test)]
                 Some(NetworkCommand::TestMediaClient(tx))=>{let _=tx.send(swarm.media.client.clone());}
                 #[cfg(test)]
-                Some(NetworkCommand::TestEnableMixer(view_url)) => {
-                    local_media.test_view_url = view_url;
+                Some(NetworkCommand::TestEnableMixer(media_url)) => {
+                    local_media.test_media_url = media_url;
                     audio_player = Some(player::AudioPlayer::test_mixer());
                 }
                 #[cfg(test)]
@@ -883,7 +890,7 @@ async fn run_network_with_output(
                         has_room_peers: false,
                         bilibili_tracks: Default::default(),
                         #[cfg(test)]
-                        test_view_url: None,
+                        test_media_url: None,
                         ..local_media
                     };
                     pending_tracks.clear();
@@ -9469,20 +9476,47 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn bilibili_412_listener_prepares_from_a_partially_buffered_room_peer() {
-        check_bilibili_peer_audio(false).await;
+        check_peer_audio(PeerAudioCase::Bilibili412).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn two_remaining_listeners_share_audio_after_bilibili_lookup_failure() {
-        check_bilibili_peer_audio(true).await;
+        check_peer_audio(PeerAudioCase::BilibiliAfterDeparture).await;
     }
 
-    async fn check_bilibili_peer_audio(after_departure: bool) {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn netease_listener_prepares_and_seeks_from_a_room_peer_after_download_failure() {
+        check_peer_audio(PeerAudioCase::NeteaseDownload).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn netease_requester_uses_peer_audio_instead_of_skipping_after_download_failure() {
+        check_peer_audio(PeerAudioCase::NeteaseRequester).await;
+    }
+
+    enum PeerAudioCase {
+        Bilibili412,
+        BilibiliAfterDeparture,
+        NeteaseDownload,
+        NeteaseRequester,
+    }
+
+    async fn check_peer_audio(case: PeerAudioCase) {
         use std::sync::Arc;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let after_departure = matches!(case, PeerAudioCase::BilibiliAfterDeparture);
+        let listener_leads = matches!(case, PeerAudioCase::NeteaseRequester);
+        let netease = listener_leads || matches!(case, PeerAudioCase::NeteaseDownload);
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = server.local_addr().unwrap();
-        let data = std::fs::read(crate::local_audio::tests::wav(120).path()).unwrap();
+        let data = if netease {
+            // 120 seconds of 48 kHz MPEG-1 Layer III silence at 192 kbit/s.
+            let mut frame = [0u8; 576];
+            frame[..4].copy_from_slice(&[0xff, 0xfb, 0xb4, 0]);
+            frame.repeat(5000)
+        } else {
+            std::fs::read(crate::local_audio::tests::wav(120).path()).unwrap()
+        };
         let blocks = Arc::new(AtomicU64::new(0));
         let count = blocks.clone();
         let failed_probes = Arc::new(AtomicU64::new(0));
@@ -9517,7 +9551,12 @@ mod tests {
                     socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
                 } else if path.starts_with("GET /primary ") {
                     probes.fetch_add(1, Ordering::Relaxed);
-                    socket.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                    let status = if netease {
+                        "404 Not Found"
+                    } else {
+                        "403 Forbidden"
+                    };
+                    socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
                 } else {
                     assert!(path.starts_with("GET /audio "));
                     let (status, start, end) = range
@@ -9555,23 +9594,41 @@ mod tests {
             }
             departing.abort();
         }
+        let audio = format!("http://{address}/audio");
+        let primary = format!("http://{address}/primary");
+        let (song, donor_url, listener_url, blocked_code, received_code) = if netease {
+            (
+                netease::test_track(120_000),
+                Some(audio),
+                primary,
+                "media.netease_blocked",
+                "media.netease_peer_audio",
+            )
+        } else {
+            let mut song = track("bilibili:BV1Aa411N7ab:1:123", 120_000);
+            song.bvid = "BV1Aa411N7ab".into();
+            song.audio_url = primary;
+            song.audio_backups = vec![audio];
+            (
+                song,
+                None,
+                format!("http://{address}/view"),
+                "media.bilibili_blocked",
+                "media.bilibili_peer_audio",
+            )
+        };
         donor
             .commands
-            .send(NetworkCommand::TestEnableMixer(None))
+            .send(NetworkCommand::TestEnableMixer(donor_url))
             .await
             .unwrap();
         listener
             .commands
-            .send(NetworkCommand::TestEnableMixer(Some(format!(
-                "http://{address}/view"
-            ))))
+            .send(NetworkCommand::TestEnableMixer(Some(listener_url)))
             .await
             .unwrap();
-        let mut song = track("bilibili:BV1Aa411N7ab:1:123", 120_000);
-        song.bvid = "BV1Aa411N7ab".into();
-        song.audio_url = format!("http://{address}/primary");
-        song.audio_backups = vec![format!("http://{address}/audio")];
-        donor
+        let requester = if listener_leads { &listener } else { &donor };
+        requester
             .commands
             .send(NetworkCommand::EnqueueTestTrack(song))
             .await
@@ -9580,12 +9637,28 @@ mod tests {
         let mut received = false;
         let mut ready = false;
         let mut direct_bytes = 0;
+        let mut committed = false;
+        let mut playing = false;
+        let mut observe_commit = |event: &UiEvent| {
+            match event {
+                UiEvent::Log(log) if log.code == "playback.committed" => {
+                    assert_eq!(log.details["ready"], 2);
+                    assert_eq!(log.details["required"], 2);
+                    committed = true;
+                }
+                UiEvent::Playback(Some(view)) if view.playing && committed => playing = true,
+                _ => {}
+            }
+            playing
+        };
         listener
             .recv_matching(Duration::from_secs(80), |e| {
+                let started = !listener_leads || observe_commit(&e);
                 match e {
                     UiEvent::Log(log) => match log.code.as_str() {
-                        "media.bilibili_blocked" => blocked = true,
-                        "media.bilibili_peer_audio" => received = true,
+                        code if code == blocked_code => blocked = true,
+                        code if code == received_code => received = true,
+                        "playback.listener_failed" | "playback.leader_failed" => panic!("{log:?}"),
                         _ => {}
                     },
                     UiEvent::PlaybackCache(Some(cache))
@@ -9601,7 +9674,8 @@ mod tests {
                     }
                     _ => {}
                 }
-                (blocked
+                (started
+                    && blocked
                     && received
                     && ready
                     && direct_bytes
@@ -9610,21 +9684,16 @@ mod tests {
             })
             .await;
         assert!(direct_bytes < 120_000 * crate::buffered_audio::BYTES_PER_MS);
-        let mut committed = false;
-        donor
-            .recv_matching(Duration::from_secs(15), |e| match e {
-                UiEvent::Log(log) if log.code == "playback.committed" => {
-                    assert_eq!(log.details["ready"], 2);
-                    assert_eq!(log.details["required"], 2);
-                    committed = true;
-                    None
-                }
-                UiEvent::Playback(Some(view)) if view.playing && committed => Some(()),
-                _ => None,
-            })
-            .await;
+        if !listener_leads {
+            donor
+                .recv_matching(Duration::from_secs(15), |e| {
+                    observe_commit(&e).then_some(())
+                })
+                .await;
+        }
         let seek = 61_123;
-        donor
+        let requester = if listener_leads { &listener } else { &donor };
+        requester
             .commands
             .send(NetworkCommand::Seek(seek))
             .await
@@ -9633,7 +9702,7 @@ mod tests {
             matches!(e, UiEvent::PlaybackCache(Some(view)) if view.status == PlaybackCacheStatus::Ready
                 && view.buffered_from_ms == seek && view.buffered_until_ms >= seek + media_cache::READY_WINDOW_MS).then_some(())
         }).await;
-        assert_eq!(blocks.load(Ordering::Relaxed), 1);
+        assert_eq!(blocks.load(Ordering::Relaxed), u64::from(!netease));
         assert_eq!(failed_probes.load(Ordering::Relaxed), 1);
         donor.abort();
         listener.abort();

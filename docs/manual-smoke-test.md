@@ -143,6 +143,17 @@ Capture on failure:
 - Playback session id.
 - Whether the stuck peer is leader or follower.
 
+## NetEase Music Peer Fallback
+
+1. Connect two updated clients. On one client, make the NetEase MP3 host
+   unavailable while keeping song metadata and room connections accessible.
+2. Queue a public song on the other client. Check for `media.netease_blocked`
+   followed by `media.netease_peer_audio` on the affected client.
+3. Verify both clients start the same song. Seek beyond the opening window
+   from the requester and check that both continue at the new position.
+4. Repeat with the affected client requesting a different song. Confirm the
+   room waits for both listeners to buffer and plays that song without skipping.
+
 ## Playback Votes
 
 With an active track:
