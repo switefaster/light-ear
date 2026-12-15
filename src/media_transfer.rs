@@ -5,6 +5,8 @@ use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
+#[path = "media_assist.rs"]
+mod assist;
 #[path = "media_exchange.rs"]
 mod exchange;
 pub(in crate::backend) use exchange::Exchange;
@@ -20,6 +22,8 @@ pub(in crate::backend) struct Request {
     trail: Vec<String>,
     speculative: bool,
     have: Vec<u64>,
+    probe: bool,
+    assist: bool,
 }
 #[async_trait::async_trait]
 impl rr::Codec for Codec {
@@ -28,7 +32,7 @@ impl rr::Codec for Codec {
     type Response = Option<Piece>;
     async fn read_request<T: AsyncRead + Unpin + Send>(
         &mut self,
-        _: &Self::Protocol,
+        protocol: &Self::Protocol,
         io: &mut T,
     ) -> io::Result<Request> {
         let mut buf = Vec::new();
@@ -47,12 +51,17 @@ impl rr::Codec for Codec {
             Ok(v)
         }
         let flags = take(&mut input, 1)?[0];
-        if flags > 3 {
+        if flags > 15 || (flags > 3 && protocol.as_ref() != "/light-ear/media/2") {
             return Err(invalid());
         }
         let i = u64::from_be_bytes(take(&mut input, 8)?.try_into().unwrap());
         let len = u16::from_be_bytes(take(&mut input, 2)?.try_into().unwrap()) as usize;
-        let d = serde_json::from_slice(take(&mut input, len)?)?;
+        let d: Descriptor = serde_json::from_slice(take(&mut input, len)?)?;
+        if crate::buffered_audio::is_opus(&d.info.format)
+            && protocol.as_ref() != "/light-ear/media/2"
+        {
+            return Err(invalid());
+        }
         let hops = u16::from_be_bytes(take(&mut input, 2)?.try_into().unwrap()) as usize;
         if hops > directory::MAX_PEERS {
             return Err(invalid());
@@ -80,16 +89,28 @@ impl rr::Codec for Codec {
             speculative: flags & 2 != 0,
             trail,
             have,
+            probe: flags & 4 != 0,
+            assist: flags & 8 != 0,
         })
     }
     async fn write_request<T: AsyncWrite + Unpin + Send>(
         &mut self,
-        _: &Self::Protocol,
+        protocol: &Self::Protocol,
         io: &mut T,
         r: Request,
     ) -> io::Result<()> {
+        if (r.probe || r.assist || crate::buffered_audio::is_opus(&r.d.info.format))
+            && protocol.as_ref() != "/light-ear/media/2"
+        {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         let descriptor = serde_json::to_vec(&r.d)?;
-        let mut buf = vec![r.lane as u8 | ((r.speculative as u8) << 1)];
+        let mut buf = vec![
+            r.lane as u8
+                | ((r.speculative as u8) << 1)
+                | ((r.probe as u8) << 2)
+                | ((r.assist as u8) << 3),
+        ];
         buf.extend(r.i.to_be_bytes());
         buf.extend(
             u16::try_from(descriptor.len())
@@ -149,6 +170,149 @@ impl rr::Codec for Codec {
     }
 }
 
+#[cfg(test)]
+mod protocol_tests {
+    use super::*;
+    use rr::Codec as _;
+
+    #[tokio::test]
+    async fn foreign_bridge_keeps_verified_pieces_across_queue_to_playback_handoff() {
+        // Submitting the read to the same worker also waits for all prior cache jobs.
+        async fn cached(helper: &Media, d: &Descriptor) -> bool {
+            let (tx, rx) = oneshot::channel();
+            let d = d.clone();
+            helper.disk.submit(move |store| {
+                let _ = tx.send(store.read(&d, 0).is_some());
+            });
+            rx.await.unwrap()
+        }
+        let file = local_audio::tests::wav(10);
+        let (d, source) = local_audio::tests::scan(&file);
+        let mut owner = local_audio::Store::default();
+        owner.source(&d, source);
+        let piece = owner.read(&d, 0).unwrap();
+        let queue = |version, items| WireMessage::QueueState {
+            state: QueueState {
+                version,
+                updated_at_micros: version as i64,
+                updated_by: d.info.owner.clone(),
+                items,
+            },
+            nonce: 0,
+        };
+        let item = QueueItem {
+            item_id: "item".into(),
+            track: d.track(),
+            requested_by: d.info.owner.clone(),
+            added_at_micros: 1,
+        };
+        let mut helper = Media::default();
+        let start = Instant::now();
+        let leases = HashSet::from(["music".to_owned()]);
+        helper.observe_transit_audio("music", &queue(1, vec![item]), start);
+        let descriptor = d.clone();
+        helper
+            .disk
+            .submit(move |store| store.put(&descriptor, 0, &piece).unwrap());
+
+        // The leader consumes the reservation before publishing playback.
+        // Both snapshots travel independently, possibly over different trees.
+        let commit = start + exchange::REQUEST_TIMEOUT;
+        helper.observe_transit_audio("music", &queue(2, vec![]), commit);
+        helper.maintain_transit_cache(commit, None, leases.clone());
+        assert!(
+            cached(&helper, &d).await,
+            "the bridge would fetch piece zero twice"
+        );
+        let playback = |version, playing: bool| WireMessage::PlaybackState {
+            state: PlaybackState {
+                session_id: "start".into(),
+                leader_peer_id: d.info.owner.clone(),
+                track: playing.then(|| d.track()),
+                track_requested_by: playing.then(|| d.info.owner.clone()),
+                state_version: version,
+                issued_at_micros: version as i64 + 2,
+                playing,
+                position_ms: 0,
+                anchor_time_micros: 3,
+                rate: 1.,
+            },
+            nonce: 0,
+        };
+        let playing = commit + Duration::from_secs(1);
+        helper.observe_transit_audio("music", &playback(1, true), playing);
+        let idle = playing + exchange::REQUEST_TIMEOUT;
+        helper.maintain_transit_cache(idle, None, leases.clone());
+        assert!(cached(&helper, &d).await);
+
+        helper.observe_transit_audio("music", &playback(2, false), idle);
+        helper.maintain_transit_cache(idle + exchange::REQUEST_TIMEOUT, None, leases);
+        assert!(
+            !cached(&helper, &d).await,
+            "an unreferenced piece should expire"
+        );
+
+        // Losing the forwarding lease must bypass the handoff grace.
+        let restart = idle + exchange::REQUEST_TIMEOUT;
+        helper.observe_transit_audio("music", &playback(3, true), restart);
+        let piece = owner.read(&d, 0).unwrap();
+        let descriptor = d.clone();
+        helper
+            .disk
+            .submit(move |store| store.put(&descriptor, 0, &piece).unwrap());
+        assert!(cached(&helper, &d).await);
+        helper.maintain_transit_cache(restart, None, HashSet::new());
+        assert!(!cached(&helper, &d).await);
+    }
+
+    #[tokio::test]
+    async fn legacy_pcm_and_v2_inventory_negotiate_separately() {
+        let key = identity::Keypair::generate_ed25519();
+        let d =
+            crate::buffered_audio::request("r", &crate::netease::test_track(60_000), &key).unwrap();
+        let mut req = Request {
+            d,
+            i: 123,
+            lane: 1,
+            trail: vec![key.public().to_peer_id().to_string()],
+            speculative: false,
+            have: vec![],
+            probe: false,
+            assist: false,
+        };
+        let old = libp2p::StreamProtocol::new("/light-ear/media/1");
+        let new = libp2p::StreamProtocol::new("/light-ear/media/2");
+        let mut bytes = vec![];
+        Codec
+            .write_request(&old, &mut bytes, req.clone())
+            .await
+            .unwrap();
+        assert_eq!(bytes[0], 1);
+        let parsed = Codec.read_request(&old, &mut &bytes[..]).await.unwrap();
+        assert!(!parsed.probe && !parsed.assist && parsed.d.valid("r"));
+        req.probe = true;
+        req.assist = true;
+        bytes.clear();
+        assert!(
+            Codec
+                .write_request(&old, &mut bytes, req.clone())
+                .await
+                .is_err()
+        );
+        Codec
+            .write_request(&new, &mut bytes, req.clone())
+            .await
+            .unwrap();
+        assert!(Codec.read_request(&old, &mut &bytes[..]).await.is_err());
+        let parsed = Codec.read_request(&new, &mut &bytes[..]).await.unwrap();
+        assert!(parsed.probe && parsed.assist);
+        req.d = crate::buffered_audio::compressed(&req.d, &key).unwrap();
+        req.probe = false;
+        req.assist = false;
+        bytes.clear();
+        assert!(Codec.write_request(&old, &mut bytes, req).await.is_err());
+    }
+}
 type Channel = rr::ResponseChannel<Option<Piece>>;
 enum Waiter {
     Local(oneshot::Sender<Option<Piece>>, Instant),
@@ -156,6 +320,8 @@ enum Waiter {
 }
 struct Flight {
     retry_avoiding: Option<ConnectionId>,
+    hedged: bool,
+    winner: Option<(PeerId, ConnectionId)>,
     scope: Arc<std::sync::atomic::AtomicBool>,
     req: Request,
     wait: Vec<Waiter>,
@@ -221,9 +387,13 @@ struct TransitReferences {
     queue_version: (u64, i64),
     queue: HashSet<local_audio::Hash>,
     playback_version: (u64, i64),
-    playing: Option<local_audio::Hash>,
+    playing: Vec<local_audio::Hash>,
+    prune_after: Option<Instant>,
 }
 pub(in crate::backend) struct Media {
+    #[cfg(test)]
+    pub(in crate::backend) no_tree: bool,
+    access: assist::Access,
     disk: Disk,
     disk_slots: Arc<tokio::sync::Semaphore>,
     transit_refs: HashMap<String, TransitReferences>,
@@ -249,9 +419,11 @@ pub(in crate::backend) struct Media {
     pub(in crate::backend) refs: HashSet<local_audio::Hash>,
     pub(super) p95: Option<u64>,
     pub(super) upload_utilization: u8,
-    rate_samples: VecDeque<(Instant, Instant, u64)>,
-    shortfall: Option<u64>,
+    pub(super) delivery: crate::delivery::Controller,
+    throttled: Option<Instant>,
     last_tx: u64,
+    logged_audio: [u64; 2],
+    missing: std::collections::BTreeSet<u64>,
     waiting: Option<Instant>,
     foreground: Option<(String, local_audio::Hash)>,
     report_changed: bool,
@@ -264,10 +436,14 @@ impl Default for Media {
         let (tx, needs) = mpsc::channel(64);
         let (disk_tx, disk_rx) = mpsc::channel(128);
         Self {
+            #[cfg(test)]
+            no_tree: false,
+            access: Default::default(),
             disk: Default::default(),
             disk_slots: Arc::new(tokio::sync::Semaphore::new(128)),
             transit_refs: Default::default(),
             client: Client {
+                policy: Default::default(),
                 tx,
                 wake: Default::default(),
             },
@@ -292,9 +468,11 @@ impl Default for Media {
             refs: Default::default(),
             p95: None,
             upload_utilization: 0,
-            rate_samples: Default::default(),
-            shortfall: None,
+            delivery: Default::default(),
+            throttled: None,
             last_tx: 0,
+            logged_audio: [0; 2],
+            missing: Default::default(),
             waiting: None,
             foreground: None,
             report_changed: false,
@@ -335,13 +513,34 @@ impl Media {
         {
             self.foreground = None;
             self.report_changed = true;
+            self.missing.clear();
             self.waiting = None;
-            self.shortfall = None;
-            self.rate_samples.clear();
+            self.delivery = Default::default();
+            *self.client.policy.lock().unwrap() = Default::default();
         }
     }
     pub(in crate::backend) fn busy(&self) -> bool {
         !self.flights.is_empty() || !self.uploads.is_empty()
+    }
+    fn wanted(&self, key: &PieceKey, generation: u64) -> bool {
+        self.flights.get(key).is_some_and(|f| {
+            f.generation == generation
+                && f.winner.is_none()
+                && f.wait.iter().any(|w| match w {
+                    Waiter::Local(tx, _) => !tx.is_closed(),
+                    Waiter::Remote(_, _, ch, _) => ch.is_open(),
+                })
+        })
+    }
+    pub(super) fn supplier_limited(&self, id: ConnectionId) -> bool {
+        self.access.limited(id)
+    }
+    pub(super) fn pressure(&self, id: ConnectionId) -> u64 {
+        self.outbound
+            .iter()
+            .filter(|((c, _), r)| *c == id && self.wanted(&r.key, r.generation))
+            .map(|(_, r)| r.bytes)
+            .sum()
     }
     pub(super) fn outstanding(&self, id: ConnectionId) -> (usize, Option<Instant>, bool) {
         let mut count = 0;
@@ -349,7 +548,9 @@ impl Media {
         let oldest = self
             .outbound
             .iter()
-            .filter_map(|(&(c, _), req)| (c == id).then_some(req.started))
+            .filter_map(|(&(c, _), req)| {
+                (c == id && self.wanted(&req.key, req.generation)).then_some(req.started)
+            })
             .inspect(|_| receiving = true)
             .chain(
                 self.sent
@@ -360,11 +561,9 @@ impl Media {
             .min();
         (count, oldest, receiving)
     }
-}
-impl Network {
     /// Helpers retain only byte-cache references. They never install remote queue or player state.
-    pub(super) fn observe_transit_audio(&mut self, room: &str, wire: &WireMessage) {
-        let view = self.media.transit_refs.entry(room.into()).or_default();
+    pub(super) fn observe_transit_audio(&mut self, room: &str, wire: &WireMessage, now: Instant) {
+        let view = self.transit_refs.entry(room.into()).or_default();
         match wire {
             WireMessage::QueueState { state, .. } | WireMessage::QueueResponse { state, .. }
                 if (state.version, state.updated_at_micros) > view.queue_version =>
@@ -373,7 +572,7 @@ impl Network {
                 view.queue = state
                     .items
                     .iter()
-                    .filter_map(|q| crate::buffered_audio::reference(room, &q.track))
+                    .flat_map(|q| crate::buffered_audio::references(room, &q.track))
                     .collect();
             }
             WireMessage::PlaybackState { state, .. }
@@ -384,18 +583,59 @@ impl Network {
                 view.playing = state
                     .track
                     .as_ref()
-                    .and_then(|t| crate::buffered_audio::reference(room, t));
+                    .into_iter()
+                    .flat_map(|t| crate::buffered_audio::references(room, t))
+                    .collect();
             }
             _ => return,
         }
-        let mut roots = view.queue.clone();
-        roots.extend(view.playing);
-        self.media.retain_room(room, &roots);
+        // Queue removal and playback commit arrive separately. A helper can
+        // see neither reference for a moment even while forwarding the track.
+        // Allow one request interval for the two snapshots to converge.
+        view.prune_after = Some(now + exchange::REQUEST_TIMEOUT);
     }
+
+    fn maintain_transit_cache(
+        &mut self,
+        now: Instant,
+        joined: Option<String>,
+        leases: HashSet<String>,
+    ) {
+        self.transit_refs
+            .retain(|room, _| leases.contains(room) && Some(room) != joined.as_ref());
+        for (room, view) in &mut self.transit_refs {
+            if view.prune_after.is_none_or(|deadline| now < deadline) {
+                continue;
+            }
+            view.prune_after = None;
+            let mut roots = view.queue.clone();
+            roots.extend(view.playing.iter().copied());
+            // Foreign snapshots are cache hints. Only the live downstream
+            // request and route admission govern work already in progress.
+            roots.extend(self.flights.keys().filter(|k| &k.0 == room).map(|k| k.1));
+            roots.extend(
+                self.uploads
+                    .iter()
+                    .filter(|u| &u.room == room)
+                    .map(|u| u.root),
+            );
+            let room = room.clone();
+            self.disk.submit(move |s| s.retain(&room, &roots));
+        }
+        self.disk
+            .submit(move |s| s.expire_transit(joined.as_ref(), &leases));
+    }
+}
+
+impl Network {
     pub(in crate::backend) fn signer(&self) -> identity::Keypair {
         self.key.clone()
     }
     fn media_admits(&self, room: &str, lane: usize, p: &PeerId) -> bool {
+        #[cfg(test)]
+        if self.media.no_tree {
+            return false;
+        }
         if lane > 1
             || !self
                 .directory
@@ -454,10 +694,13 @@ impl Network {
             let root = (n.descriptor.info.room.clone(), n.descriptor.info.root);
             if self.media.foreground.as_ref() != Some(&root) {
                 self.media.foreground = Some(root);
+                self.media.missing.clear();
                 self.media.waiting = None;
-                self.media.shortfall = None;
-                self.media.rate_samples.clear();
+                self.media.delivery = Default::default();
             }
+        }
+        if !n.speculative {
+            self.media.delivery.begin(&n.descriptor);
         }
         let lane = if self.media.assigned[0] == self.media.assigned[1] {
             (n.index % 2) as usize
@@ -471,6 +714,8 @@ impl Network {
             trail: vec![],
             speculative: n.speculative,
             have: vec![],
+            probe: false,
+            assist: false,
         };
         if n.retry {
             self.media.retries += 1
@@ -516,6 +761,8 @@ impl Network {
             key.clone(),
             Flight {
                 retry_avoiding: None,
+                hedged: false,
+                winner: None,
                 scope: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 req,
                 wait: vec![w],
@@ -534,7 +781,13 @@ impl Network {
                 (Some(piece), Some(key)) => {
                     crate::buffered_audio::sign(&d, index, piece.bytes, &key)
                 }
-                (None, Some(key)) => source.and_then(|s| s.read(&d, index, &key)),
+                (None, Some(key)) => source.and_then(|window| {
+                    let piece = window.read(&d, index, &key)?;
+                    if crate::buffered_audio::is_opus(&d.info.format) {
+                        let _ = s.put(&d, index, &piece);
+                    }
+                    Some(piece)
+                }),
                 (cached, None) => cached,
             };
             let _ = tx.blocking_send(DiskResult(key, gen_id, p));
@@ -553,10 +806,23 @@ impl Network {
         }
     }
 
-    fn media_route(&mut self, key: &PieceKey) {
+    fn media_route(&mut self, key: &PieceKey, hedge: bool) {
         let Some(f) = self.media.flights.get(key) else {
             return;
         };
+        if f.winner.is_some() {
+            return;
+        }
+        let pending = self
+            .media
+            .outbound
+            .values()
+            .any(|r| r.key == *key && r.generation == f.generation);
+        // Only the one explicit hedge may overlap an existing request.
+        // A failed hedge cannot recursively create another duplicate.
+        if pending && !hedge {
+            return;
+        }
         if !self.media_authorized(&f.req.d) || f.req.trail.len() >= directory::MAX_PEERS {
             self.media_finish(key, None);
             return;
@@ -596,11 +862,13 @@ impl Network {
                 {
                     continue;
                 }
-                let near = self
-                    .media
-                    .copies
-                    .get(&(p, key.clone()))
-                    .is_some_and(|t| t.elapsed() < Duration::from_secs(60));
+                let hint = self.media.access.hint(p, key);
+                let near = hint == Some(true)
+                    || self
+                        .media
+                        .copies
+                        .get(&(p, key.clone()))
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(60));
                 let recent_supplier = f.req.d.buffered()
                     && (1..=4).any(|back| {
                         key.2
@@ -616,17 +884,36 @@ impl Network {
                     .records
                     .get(id)
                     .map_or(0, |s| s.record.upload_utilization as u64 / 40);
-                let direct = self.routes.get(&p).is_some_and(|r| r.values().any(|v| v.0));
+                let eta = self
+                    .routes
+                    .get(&p)
+                    .and_then(|r| {
+                        r.keys()
+                            .map(|id| {
+                                self.balance.estimate(
+                                    *id,
+                                    self.media.pressure(*id),
+                                    f.req.d.piece_len(key.2).unwrap_or(PIECE as u64),
+                                )
+                            })
+                            .min()
+                    })
+                    .unwrap_or(5000);
                 // A cached neighbor and an owner-facing branch can both supply the piece.
                 // Outstanding work and confirmed transfer time can outweigh locality.
                 let exploration = key.2 % 32 == 0 && lane == f.req.lane;
                 let delay = if exploration { 0 } else { cost };
                 choices.push((
                     !near && !dist.contains_key(id),
-                    !direct,
+                    eta.saturating_sub(350) / 150
+                        + if hint == Some(false) && f.req.d.buffered() {
+                            4
+                        } else {
+                            0
+                        },
                     delay
                         + utilization
-                        + u64::from(lane != f.req.lane)
+                        + 2 * u64::from(lane != f.req.lane)
                         + u64::from(!near && !recent_supplier),
                     dist.get(id).copied().unwrap_or(512),
                     lane,
@@ -634,24 +921,51 @@ impl Network {
                 ));
             }
         }
+        if f.req.trail.is_empty() && !f.req.speculative {
+            for (&id, &peer) in &self.media.access.assisting {
+                if !f.tried.contains(&peer)
+                    && self.assist_allowed(peer, &f.req.d)
+                    && self.media.access.can_serve(id, key)
+                {
+                    let cost = self.balance.estimate(
+                        id,
+                        self.media.pressure(id),
+                        f.req.d.piece_len(key.2).unwrap_or(48000),
+                    );
+                    choices.push((false, cost / 150, 0, 0, 2, peer));
+                }
+            }
+        }
         let Some((_, _, _, _, lane, p)) = choices.into_iter().min() else {
-            self.media_finish(key, None);
+            if !pending {
+                self.media_finish(key, None);
+            }
             return;
         };
-        let Some(connection) = self.media_connection(p, f.retry_avoiding, true) else {
-            self.media_finish(key, None);
+        let selected = if lane == 2 {
+            self.media.access.assisting.iter().find_map(|(&id, &peer)| {
+                (peer == p && self.media.access.can_serve(id, key)).then_some(id)
+            })
+        } else {
+            self.media_connection(p, f.retry_avoiding, f.req.d.piece_len(key.2))
+        };
+        let Some(connection) = selected else {
+            if !pending {
+                self.media_finish(key, None);
+            }
             return;
         };
         let f = self.media.flights.get_mut(key).unwrap();
         let mut req = f.req.clone();
-        req.lane = lane;
+        req.lane = lane % 2;
+        req.assist = lane == 2;
         req.trail.push(local.to_string());
         if !f.tried.is_empty() {
             self.media.retries += 1
         }
         let bytes = f.req.d.piece_len(key.2).expect("admitted piece index");
         if f.req.trail.is_empty() && f.tried.is_empty() {
-            self.media.assigned[lane] += bytes;
+            self.media.assigned[lane % 2] += bytes;
         }
         f.tried.insert(p);
         let Some(id) = self
@@ -660,7 +974,9 @@ impl Network {
             .media
             .send_request(p, connection, req)
         else {
-            self.media_finish(key, None);
+            if !pending {
+                self.media_finish(key, None);
+            }
             return;
         };
         self.media.outbound.insert(
@@ -693,34 +1009,41 @@ impl Network {
                 .any(|w| matches!(w, Waiter::Local(tx, _) if !tx.is_closed()))
         {
             let now = Instant::now();
-            let samples = &mut self.media.rate_samples;
-            samples.push_back((f.started, now, piece.bytes.len() as u64));
-            samples.retain(|(_, end, _)| now - *end < Duration::from_secs(15));
-            // Completions are ordered by end time. Charge overlapping transfers for
-            // their shared wall-clock interval only once, and exclude idle gaps.
-            let mut frontier = now;
-            let mut busy = Duration::ZERO;
-            let mut bytes = 0;
-            for &(start, end, size) in samples.iter().rev() {
-                busy += end.min(frontier).saturating_duration_since(start);
-                frontier = frontier.min(start);
-                bytes += size;
-            }
-            if busy >= Duration::from_secs(2) {
-                let demand =
-                    (f.req.d.info.length as u128 * 1000 / f.req.d.info.duration_ms as u128) as u64;
-                let measured = bytes * 1000 / busy.as_millis() as u64;
-                self.media.shortfall =
-                    (measured < demand).then(|| (demand - measured).div_ceil(1024));
-            } else {
-                self.media.shortfall = None;
+            if let Some((peer, id)) = f.winner
+                && self
+                    .media
+                    .foreground
+                    .as_ref()
+                    .is_some_and(|r| r.0 == key.0 && r.1 == key.1)
+            {
+                self.media.delivery.record(
+                    now,
+                    peer,
+                    id,
+                    key.2,
+                    piece.bytes.len() as u64,
+                    (now - f.started).as_millis() as u64,
+                );
             }
         }
         for w in std::mem::take(&mut f.wait) {
             match w {
                 Waiter::Local(tx, requested) => {
+                    if tx.is_closed() {
+                        continue;
+                    }
+                    if self
+                        .media
+                        .foreground
+                        .as_ref()
+                        .is_none_or(|r| r.0 != key.0 || r.1 != key.1)
+                    {
+                        let _ = tx.send(p.as_deref().cloned());
+                        continue;
+                    }
                     if p.is_some() && !f.req.speculative {
-                        if self.media.waiting.take().is_some() {
+                        self.media.missing.remove(&key.2);
+                        if self.media.missing.is_empty() && self.media.waiting.take().is_some() {
                             self.media.notices.push_back(
                                 Event::info(
                                     "media.source_recovered",
@@ -734,22 +1057,26 @@ impl Network {
                         self.media
                             .samples
                             .push_back((Instant::now(), requested.elapsed().as_millis() as u64));
-                    } else if p.is_none()
-                        && !f.req.speculative
-                        && self
+                    } else if p.is_none() && !f.req.speculative {
+                        if self.media.missing.len() < 64 {
+                            self.media.missing.insert(key.2);
+                        }
+                        if self
                             .media
                             .waiting
                             .is_none_or(|t| t.elapsed() > Duration::from_secs(8))
-                    {
-                        self.media.waiting = Some(Instant::now());
-                        self.media
+                        {
+                            self.media.waiting = Some(Instant::now());
+                            self.media
                             .notices
                             .push_back(Event::warn(
                                     "media.source_missing",
                                     "Waiting for an audio source. No reachable peer supplied the requested piece.")
                                     .reference("source",format!("{:x?}",f.req.d.info.root))
                                     .label("track",&f.req.d.info.title)
-                                    .field("piece",f.req.i));
+                                    .field("piece",f.req.i)
+                                    .field("availability",self.media.access.availability(key)));
+                        }
                     }
                     let _ = tx.send(p.as_deref().cloned());
                 }
@@ -793,19 +1120,17 @@ impl Network {
                     },
                 ..
             } => {
-                let direct = self
-                    .routes
-                    .get(&peer)
-                    .and_then(|r| r.get(&connection_id))
-                    .is_some_and(|r| r.0);
-                let bypass = !direct
-                    && !self.degraded(&peer)
-                    && self
-                        .routes
-                        .get(&peer)
-                        .is_some_and(|r| r.values().any(|r| r.0));
-                if bypass
-                    || !self.media_admits(&r.d.info.room, r.lane, &peer)
+                // A listener may be striping across direct and relayed sockets.
+                let allowed = if r.assist {
+                    r.trail.len() == 1
+                        && r.have.is_empty()
+                        && !r.speculative
+                        && self.assist_allowed(peer, &r.d)
+                        && (r.probe || self.media.access.granted(connection_id, r.d.info.root))
+                } else {
+                    self.media_admits(&r.d.info.room, r.lane, &peer)
+                };
+                if !allowed
                     || !self.media_authorized(&r.d)
                     || r.i >= r.d.count()
                     || r.trail.len() > directory::MAX_PEERS
@@ -819,6 +1144,10 @@ impl Network {
                         channel,
                         None,
                     );
+                    return;
+                }
+                if r.probe {
+                    self.answer_probe(peer, (connection_id, request_id), channel, r, player);
                     return;
                 }
                 if !r.have.is_empty() {
@@ -836,7 +1165,7 @@ impl Network {
                     );
                     return;
                 }
-                let lane = r.lane;
+                let lane = if r.assist { 2 } else { r.lane };
                 let source = (self.room.as_ref() == Some(&r.d.info.room))
                     .then(|| player.and_then(|p| p.buffered_source(&r.d)))
                     .flatten();
@@ -857,6 +1186,9 @@ impl Network {
                     },
                 ..
             } => {
+                if self.probe_response(peer, (connection_id, request_id), response.as_ref()) {
+                    return;
+                }
                 let Some(PendingRequest {
                     key,
                     generation: g,
@@ -870,8 +1202,6 @@ impl Network {
                 };
                 let s = self.media.links.entry(peer.to_string()).or_default();
                 s.outstanding_bytes = s.outstanding_bytes.saturating_sub(bytes);
-                let ms = start.elapsed().as_millis() as u64;
-                s.latency_ms = (3 * s.latency_ms + ms) / 4;
                 let direct = self
                     .routes
                     .get(&peer)
@@ -884,15 +1214,30 @@ impl Network {
                     }
                     self.count_audio(peer, connection_id, p.bytes.len(), 0);
                 }
-                let Some(f) = self.media.flights.get(&key).filter(|f| f.generation == g) else {
+                if !self.media.wanted(&key, g) {
+                    if let Some(p) = response
+                        && self
+                            .media
+                            .foreground
+                            .as_ref()
+                            .is_some_and(|r| r.0 == key.0 && r.1 == key.1)
+                    {
+                        self.media.delivery.duplicates += p.bytes.len() as u64;
+                    }
                     return;
-                };
+                }
+                let f = &self.media.flights[&key];
                 if !self.media_authorized(&f.req.d) {
                     self.media_finish(&key, None);
                     return;
                 }
-                if !self.media_admits(&key.0, lane, &peer) {
-                    self.media_route(&key);
+                if !(if lane == 2 {
+                    self.assist_allowed(peer, &f.req.d)
+                        && self.media.access.assisting.get(&connection_id) == Some(&peer)
+                } else {
+                    self.media_admits(&key.0, lane, &peer)
+                }) {
+                    self.media_route(&key, false);
                     return;
                 }
                 if let Some(p) = response.filter(|p| {
@@ -902,6 +1247,9 @@ impl Network {
                         }))
                         && p.valid(&f.req.d, key.2)
                 }) {
+                    let link = self.media.links.entry(peer.to_string()).or_default();
+                    link.latency_ms =
+                        (3 * link.latency_ms + start.elapsed().as_millis() as u64) / 4;
                     self.balance
                         .media(connection_id, start, p.bytes.len(), Instant::now());
                     if f.req.d.buffered() && self.media.copies.len() < 8192 {
@@ -911,6 +1259,7 @@ impl Network {
                     }
                     let d = f.req.d.clone();
                     let scope = f.scope.clone();
+                    self.media.flights.get_mut(&key).unwrap().winner = Some((peer, connection_id));
                     let tx = self.media.disk_tx.clone();
                     let Ok(slot) = self.media.disk_slots.clone().try_acquire_owned() else {
                         self.media_finish(&key, None);
@@ -923,7 +1272,7 @@ impl Network {
                     });
                 } else {
                     self.retry_other_socket(&key, peer, connection_id);
-                    self.media_route(&key)
+                    self.media_route(&key, false)
                 }
             }
             rr::Event::OutboundFailure {
@@ -932,6 +1281,9 @@ impl Network {
                 error,
                 ..
             } => {
+                if self.media.access.failed((connection_id, request_id)) {
+                    return;
+                }
                 if let Some(PendingRequest {
                     key,
                     generation: g,
@@ -940,6 +1292,11 @@ impl Network {
                     ..
                 }) = self.media.outbound.remove(&(connection_id, request_id))
                 {
+                    if !self.media.wanted(&key, g) {
+                        let link = self.media.links.entry(p.to_string()).or_default();
+                        link.outstanding_bytes = link.outstanding_bytes.saturating_sub(bytes);
+                        return;
+                    }
                     // A handoff closes streams on the retired circuit. Retry
                     // them on the surviving socket without penalizing the peer.
                     let handoff = matches!(error, rr::OutboundFailure::ConnectionClosed)
@@ -968,7 +1325,7 @@ impl Network {
                         .is_some_and(|f| f.generation == g)
                     {
                         self.retry_other_socket(&key, p, connection_id);
-                        self.media_route(&key)
+                        self.media_route(&key, false)
                     }
                 }
             }
@@ -985,7 +1342,9 @@ impl Network {
                         self.balance.sent(connection_id, started, Instant::now());
                         self.count_audio(peer, connection_id, 0, bytes);
                     }
-                    self.media.lane_bytes[lane] += bytes as u64;
+                    if lane < 2 {
+                        self.media.lane_bytes[lane] += bytes as u64;
+                    }
                     let s = self.media.links.entry(peer.to_string()).or_default();
                     s.tx += bytes as u64;
                     if !self
@@ -1014,8 +1373,163 @@ impl Network {
             }
         }
     }
+    pub(in crate::backend) fn update_delivery(&mut self, player: Option<&player::AudioPlayer>) {
+        let now = Instant::now();
+        let extra = self.media.client.policy.lock().unwrap().extra_ms;
+        if let Some((session, ahead, playing)) = player.and_then(|p| p.delivery_window(extra)) {
+            let d = &mut self.media.delivery;
+            if d.session.as_ref().is_some_and(|s| s != &session) {
+                self.media.missing.clear();
+                self.media.waiting = None;
+                *d = Default::default();
+            }
+            d.session = Some(session);
+            d.coverage(now, ahead, playing);
+        } else if self.media.delivery.session.is_some() {
+            self.media.delivery = Default::default();
+            self.media.missing.clear();
+            self.media.waiting = None;
+            *self.media.client.policy.lock().unwrap() = Default::default();
+            self.media.report_changed = true;
+        }
+        let mut pending = self.media.waiting.is_some() && self.media.delivery.descriptor.is_some();
+        let mut oldest = None;
+        for (key, f) in &self.media.flights {
+            if !f.req.speculative
+                && f.wait
+                    .iter()
+                    .any(|w| matches!(w,Waiter::Local(tx,_) if !tx.is_closed()))
+            {
+                pending = true;
+                self.media.delivery.begin(&f.req.d);
+                if f.winner.is_none()
+                    && !f.hedged
+                    && !f.tried.is_empty()
+                    && now - f.started > Duration::from_secs(2)
+                    && oldest.as_ref().is_none_or(|k: &PieceKey| k.2 > key.2)
+                {
+                    oldest = Some(key.clone());
+                }
+            }
+        }
+        let mut rtt = 0;
+        let mut outstanding = 0;
+        for ((id, _), r) in &self.media.outbound {
+            if self.media.wanted(&r.key, r.generation)
+                && self.media.flights[&r.key]
+                    .wait
+                    .iter()
+                    .any(|w| matches!(w,Waiter::Local(tx,_) if !tx.is_closed()))
+            {
+                rtt = rtt.max(self.balance.latency(*id).unwrap_or(0));
+                outstanding += r.bytes;
+            }
+        }
+        self.media.delivery.update(now, pending, rtt, outstanding);
+        let first = self
+            .media
+            .missing
+            .first()
+            .copied()
+            .into_iter()
+            .chain(
+                self.media
+                    .flights
+                    .iter()
+                    .filter(|(_, f)| {
+                        !f.req.speculative
+                            && f.wait
+                                .iter()
+                                .any(|w| matches!(w,Waiter::Local(tx,_) if !tx.is_closed()))
+                    })
+                    .map(|(k, _)| k.2),
+            )
+            .min();
+        self.maintain_assistance(now, first);
+        let limited = self
+            .media
+            .throttled
+            .is_some_and(|t| now - t < Duration::from_secs(2));
+        let d = &mut self.media.delivery;
+        let mut policy = d.policy();
+        if d.needs_opus(now)
+            && first.is_some_and(|i| self.media.access.supports_opus(policy.root, i))
+            && let Some(desc) = d.descriptor.as_ref()
+        {
+            policy.opus = crate::buffered_audio::compressed(desc, &self.key);
+        }
+        let concurrency = policy.concurrency;
+        *self.media.client.policy.lock().unwrap() = policy;
+        let totals = self.traffic.totals;
+        let audio = [totals[2], totals[3]];
+        if (pending || limited || self.media.logged_audio != audio)
+            && d.last_report
+                .is_none_or(|t| now - t >= Duration::from_secs(10))
+        {
+            self.media.logged_audio = audio;
+            d.last_report = Some(now);
+            let mut event = Event::detail(
+                "media.delivery",
+                "Measured audio delivery and buffer coverage.",
+            )
+            .field("transport_rx_bytes", totals[0])
+            .field("transport_tx_bytes", totals[1])
+            .field("audio_rx_bytes", totals[2])
+            .field("audio_tx_bytes", totals[3])
+            .field("verified_bytes", d.verified)
+            .field("received_bps", d.rate)
+            .field("required_bps", d.demand)
+            .field("ahead_ms", d.ahead)
+            .field("rtt_ms", d.rtt_ms)
+            .field("p95_ms", d.p95_ms)
+            .field("suppliers", d.suppliers)
+            .field("outstanding_bytes", outstanding)
+            .field("duplicate_bytes", d.duplicates)
+            .field("upload_limited", limited)
+            .field("upload_limit_bps", self.media.limit)
+            .field("recovering", d.assist)
+            .field("pipeline", concurrency as u64)
+            .field("falling", d.falling)
+            .field(
+                "paths",
+                self.routes
+                    .values()
+                    .flat_map(|r| r.keys())
+                    .filter(|&&id| d.rate_for(id) > 0)
+                    .count(),
+            );
+            if let Some((session, _)) = &d.session {
+                event = event.reference("session", session);
+            }
+            self.media.notices.push_back(event);
+        }
+        // A long queue on a busy path can make many requests older than
+        // two seconds. Only hedge the first gap, and only once delivery stops.
+        if let Some(key) = oldest
+            && first == Some(key.2)
+            && self.media.delivery.assist
+            && self
+                .media
+                .delivery
+                .last_progress
+                .is_none_or(|at| now - at >= Duration::from_secs(2))
+        {
+            let f = self.media.flights.get_mut(&key).unwrap();
+            f.hedged = true;
+            if let Some((&(id, _), r)) = self
+                .media
+                .outbound
+                .iter()
+                .find(|(_, r)| r.key == key && r.generation == f.generation && r.lane != 2)
+            {
+                self.retry_other_socket(&key, r.peer, id);
+            }
+            self.media_route(&key, true);
+        }
+    }
     pub(in crate::backend) async fn media_tick(&mut self, ui: &mpsc::Sender<UiEvent>) {
         let now = Instant::now();
+        self.send_probe_replies();
         self.media.flights.retain(|_, f| {
             f.wait.retain(|w| match w {
                 Waiter::Local(tx, _) => !tx.is_closed(),
@@ -1032,7 +1546,15 @@ impl Network {
                 continue;
             }
             if p.is_none() {
-                self.media_route(&key);
+                if f.req.assist && !f.wait.iter().any(|w| matches!(w, Waiter::Local(..))) {
+                    self.media_finish(&key, None);
+                    continue;
+                }
+                if f.winner.is_some() {
+                    self.media_finish(&key, None);
+                    continue;
+                }
+                self.media_route(&key, false);
                 continue;
             }
             if !f.tried.is_empty() {
@@ -1050,6 +1572,8 @@ impl Network {
                                     d: req.d.clone(),
                                     i: req.i,
                                     have: vec![req.i],
+                                    probe: false,
+                                    assist: false,
                                     lane,
                                     trail: vec![self.local_peer_id().to_string()],
                                     speculative: true,
@@ -1078,7 +1602,7 @@ impl Network {
             for ((peer, room, _), req) in std::mem::take(&mut self.media.have_updates) {
                 if self.media_admits(&room, req.lane, &peer)
                     && self.media_authorized(&req.d)
-                    && let Some(id) = self.media_connection(peer, None, false)
+                    && let Some(id) = self.media_connection(peer, None, None)
                 {
                     self.inner.behaviour_mut().media.send_request(peer, id, req);
                 }
@@ -1097,12 +1621,20 @@ impl Network {
             let u = self.media.uploads.pop_front().unwrap();
             let bytes = u.p.bytes.len();
             if !u.channel.is_open()
-                || !self.media_admits(&u.room, u.lane, &u.peer)
+                || !(if u.lane == 2 {
+                    self.media.access.granted(u.id.0, u.root)
+                        && self.buffered_member(&u.peer.to_string(), &u.room)
+                        && self.buffered_member(&self.local_peer_id().to_string(), &u.room)
+                        && self.room.as_ref() == Some(&u.room)
+                } else {
+                    self.media_admits(&u.room, u.lane, &u.peer)
+                })
                 || (self.room.as_ref() == Some(&u.room) && !self.media.refs.contains(&u.root))
             {
                 continue;
             }
             if self.media.credit < bytes as f64 {
+                self.media.throttled = Some(now);
                 self.media.uploads.push_front(u);
                 break;
             }
@@ -1144,7 +1676,7 @@ impl Network {
         if let Some(event) = self.media.notices.pop_front() {
             send_status(ui, event).await;
         }
-        if now - self.media.report > Duration::from_secs(2) {
+        if now - self.media.report >= Duration::from_secs(1) {
             let elapsed = (now - self.media.report).as_secs_f64();
             let leases = self
                 .plan
@@ -1153,11 +1685,8 @@ impl Network {
                 .flatten()
                 .cloned()
                 .collect::<HashSet<_>>();
-            self.media.transit_refs.retain(|r, _| leases.contains(r));
-            let joined = self.room.clone();
             self.media
-                .disk
-                .submit(move |s| s.expire_transit(joined.as_ref(), &leases));
+                .maintain_transit_cache(now, self.room.clone(), leases);
             self.media.report = now;
             self.media
                 .copies
@@ -1206,7 +1735,22 @@ impl Network {
                     receiver_p95_ms: p95,
                     worst_receiver_p95_ms: worst,
                     waiting: self.media.waiting.is_some(),
-                    shortfall_kib_s: self.media.shortfall,
+                    shortfall_kib_s: self.media.delivery.shortfall,
+                    received_bps: self.media.delivery.rate,
+                    required_bps: self.media.delivery.demand,
+                    ahead_ms: self.media.delivery.ahead,
+                    suppliers: self.media.delivery.suppliers,
+                    representation: self
+                        .media
+                        .delivery
+                        .descriptor
+                        .as_ref()
+                        .map(|d| d.info.format.clone()),
+                    upload_limited: self
+                        .media
+                        .throttled
+                        .is_some_and(|t| now - t < Duration::from_secs(2)),
+                    duplicate_bytes: self.media.delivery.duplicates,
                 });
             }
         }

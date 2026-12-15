@@ -13,5 +13,7 @@ mod netease;
 mod playback_health;
 pub mod player;
 
+mod delivery;
 mod directory;
+pub mod relay_capacity;
 mod topology;

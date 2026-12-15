@@ -47,7 +47,9 @@ jobs:
           tag_name: ${{ github.ref_name }}
           name: "light-ear ${{ github.ref_name }}"
           body_path: docs/releases/${{ github.ref_name }}.md
-          files: docs/licenses/FDK-AAC-NOTICE.txt
+          files: |
+            docs/licenses/FDK-AAC-NOTICE.txt
+            docs/licenses/OPUS-NOTICE.txt
           fail_on_unmatched_files: true
           draft: true
           prerelease: ${{ contains(github.ref_name, '-') }}
@@ -88,6 +90,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             build-essential \
+            cmake \
             curl \
             file \
             libayatana-appindicator3-dev \
@@ -99,6 +102,13 @@ jobs:
             patchelf \
             wget
 
+      - name: Verify bundled Opus tools and notices
+        shell: bash
+        run: |
+          cmake --version
+          test -s docs/licenses/OPUS-NOTICE.txt
+          grep -q 'licenses/OPUS-NOTICE.txt' src-tauri/tauri.conf.json
+
       - name: Install frontend dependencies
         run: npm ci
 
@@ -106,6 +116,9 @@ jobs:
         run: |
           cargo check --locked --features fdk-aac-decoder
           cargo check --locked --manifest-path src-tauri/Cargo.toml --features fdk-aac-decoder
+
+      - name: Test bundled Opus segment playback
+        run: cargo test --locked --lib --features fdk-aac-decoder signed_opus_segments
 
       - name: Test relay identity storage
         run: cargo test --locked --bin light-ear-relay --features fdk-aac-decoder

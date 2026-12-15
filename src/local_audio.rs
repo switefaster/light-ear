@@ -129,10 +129,7 @@ impl Descriptor {
             return None;
         }
         if self.buffered() {
-            Some(
-                crate::buffered_audio::slice_ms(index, self.info.duration_ms)
-                    * crate::buffered_audio::BYTES_PER_MS,
-            )
+            Some(crate::buffered_audio::piece_size(self, index))
         } else {
             Some(
                 self.info
@@ -546,6 +543,26 @@ impl Store {
     pub(crate) fn source(&mut self, d: &Descriptor, s: Source) {
         self.sources.insert((d.info.room.clone(), d.info.root), s);
     }
+    pub(crate) fn cached_range(&self, d: &Descriptor, start: u64) -> Option<[u64; 2]> {
+        if self
+            .sources
+            .contains_key(&(d.info.room.clone(), d.info.root))
+        {
+            return Some([0, d.count()]);
+        }
+        let mut end = start;
+        for _ in 0..32 {
+            if !self.entries.contains_key(&d.key(end)) {
+                break;
+            }
+            end += if d.buffered() {
+                crate::buffered_audio::span(d, end)
+            } else {
+                1
+            };
+        }
+        (end > start).then_some([start, end])
+    }
     pub(crate) fn read(&mut self, d: &Descriptor, i: u64) -> Option<Piece> {
         if let Some(p) = self
             .sources
@@ -660,6 +677,7 @@ pub(crate) struct Need {
 }
 #[derive(Clone)]
 pub struct Client {
+    pub(crate) policy: Arc<Mutex<crate::delivery::Policy>>,
     pub(crate) wake: Arc<tokio::sync::Notify>,
     pub(crate) tx: mpsc::Sender<Need>,
 }

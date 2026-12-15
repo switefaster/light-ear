@@ -171,6 +171,8 @@ struct SharedPcm {
 }
 
 struct StreamingPcmState {
+    extra_ms: u64,
+    lossy: bool,
     samples: Vec<f32>,
     channels: Option<NonZeroU16>,
     sample_rate: Option<NonZeroU32>,
@@ -181,7 +183,35 @@ struct StreamingPcmState {
     error: Option<String>,
 }
 
+#[derive(Default)]
+struct Catchup {
+    last: Option<(u64, Instant)>,
+    rebases: u8,
+    deadline: Option<Instant>,
+}
+impl Catchup {
+    fn stranded(&mut self, target: u64, end: u64, now: Instant) -> bool {
+        if self.last.is_none_or(|(prev, _)| prev != end) {
+            self.last = Some((end, now));
+        }
+        let deadline = *self.deadline.get_or_insert(now + Duration::from_secs(90));
+        if self.rebases < 2
+            && now < deadline
+            && target > end + 5000
+            && self
+                .last
+                .is_some_and(|(_, at)| now.duration_since(at) >= Duration::from_secs(5))
+        {
+            self.last = None;
+            self.rebases += 1;
+            return true;
+        }
+        false
+    }
+}
+
 struct StreamingSession {
+    catchup: Catchup,
     opening: Option<room_audio::Opening>,
     decoder_operation: Option<String>,
     session_id: String,
@@ -327,6 +357,24 @@ impl AudioPlayer {
         player
     }
 
+    pub(crate) fn delivery_window(
+        &self,
+        extra_ms: u64,
+    ) -> Option<((String, Option<String>), u64, bool)> {
+        let s = self.streaming.as_ref()?;
+        if s.track.local_audio.is_none() && !s.bytes.peer_stream() {
+            return None;
+        }
+        let position = s.position_ms.load(Ordering::Relaxed);
+        let end = s.pcm.buffered_until_ms().min(s.duration_ms);
+        s.pcm.inner.0.lock().unwrap().extra_ms = extra_ms;
+        Some((
+            (s.session_id.clone(), s.decoder_operation.clone()),
+            end.saturating_sub(position),
+            self.playing,
+        ))
+    }
+
     pub fn current_track_id(&self) -> Option<&str> {
         self.streaming
             .as_ref()
@@ -406,10 +454,19 @@ impl AudioPlayer {
                 }
                 let position = s.position_ms.load(Ordering::Relaxed);
                 let (start, end) = stream_pcm_cache_window(&s.pcm, s.duration_ms);
+                let policy = self
+                    .pieces
+                    .as_ref()
+                    .map(|c| c.policy.lock().unwrap().clone())
+                    .unwrap_or_default();
                 start <= position
                     && end > position
-                    && (end >= position.saturating_add(media_cache::HIGH_WATERMARK_MS)
-                        || media_cache::covers_track_end(end, s.duration_ms, s.pcm.is_complete()))
+                    && (media_cache::covers_track_end(end, s.duration_ms, s.pcm.is_complete())
+                        || (!policy.pause_speculation
+                            && end
+                                >= position.saturating_add(
+                                    media_cache::HIGH_WATERMARK_MS + policy.extra_ms,
+                                )))
             });
         self.queue_prefetch.update(queue, allowed, |track| {
             let media = resolve(track);
@@ -628,6 +685,7 @@ impl AudioPlayer {
         };
         let decode_tx = event_tx.clone();
         let session = StreamingSession {
+            catchup: Default::default(),
             opening,
             decoder_operation: operation_id.clone(),
             session_id: session_id.clone(),
@@ -762,7 +820,7 @@ impl AudioPlayer {
                     .map(|streaming| streaming.duration_ms)
                     .unwrap_or(position_ms),
             );
-            let streaming = self.streaming.as_ref().unwrap();
+            let streaming = self.streaming.as_mut().unwrap();
             let previous_target = streaming.position_ms.swap(position_ms, Ordering::Relaxed);
             let ready =
                 stream_pcm_ready_for_position(&streaming.pcm, position_ms, streaming.duration_ms);
@@ -770,8 +828,22 @@ impl AudioPlayer {
             // every tick. Let the same decoder reach it while its timeline advances.
             let catching_up = !self.playing
                 && (streaming.track.local_audio.is_some() || streaming.bytes.peer_stream())
-                && (previous_target..=previous_target.saturating_add(media_cache::READY_WINDOW_MS))
-                    .contains(&position_ms);
+                && position_ms >= streaming.pcm.base_position_ms()
+                && position_ms <= previous_target.saturating_add(media_cache::READY_WINDOW_MS)
+                && !streaming.catchup.stranded(
+                    position_ms,
+                    streaming.pcm.buffered_until_ms(),
+                    Instant::now(),
+                );
+            if !ready
+                && !self.playing
+                && streaming
+                    .catchup
+                    .deadline
+                    .is_some_and(|end| Instant::now() >= end)
+            {
+                bail!("Waiting for an audio source timed out");
+            }
             self.position_ms = position_ms;
             if ready {
                 return self.restart_streaming(position_ms, playing);
@@ -786,8 +858,20 @@ impl AudioPlayer {
                         || position_ms
                             > streaming.pcm.buffered_until_ms().min(streaming.duration_ms))
                 {
+                    let op = streaming.decoder_operation.clone();
+                    send_download_event(
+                        &self.event_tx,
+                        op.as_deref(),
+                        &streaming.session_id,
+                        &streaming.track_id,
+                        crate::diagnostics::Event::detail(
+                            "media.decoder_rebased",
+                            "Repositioned a stalled or displaced decoder.",
+                        )
+                        .field("position_ms", position_ms),
+                    );
                     streaming.restart_decoder(
-                        None,
+                        op,
                         streaming.session_id.clone(),
                         streaming.track.clone(),
                         position_ms,
@@ -964,9 +1048,10 @@ impl AudioPlayer {
     }
 
     fn restart_streaming(&mut self, position_ms: u64, playing: bool) -> Result<()> {
-        let Some(streaming) = &self.streaming else {
+        let Some(streaming) = &mut self.streaming else {
             return Err(anyhow!("no streaming audio loaded"));
         };
+        streaming.catchup = Default::default();
         let (channels, sample_rate) = streaming
             .pcm
             .spec()
@@ -2425,6 +2510,8 @@ impl SharedPcm {
         Self {
             inner: Arc::new((
                 Mutex::new(StreamingPcmState {
+                    extra_ms: 0,
+                    lossy: false,
                     samples: Vec::new(),
                     channels: None,
                     sample_rate: None,
@@ -2619,6 +2706,9 @@ impl StreamingSession {
         position_ms: u64,
         event_tx: mpsc::UnboundedSender<AudioPlayerEvent>,
     ) {
+        if self.decoder_operation != operation_id {
+            self.catchup = Default::default();
+        }
         self.decoder.cancel();
         self.pcm.cancel();
         if track.local_audio.is_some() {
@@ -3161,6 +3251,7 @@ fn throttle_streaming_decode(
     duration_ms: u64,
     decoder_token: &DecodeToken,
 ) {
+    let mut full = false;
     loop {
         if decoder_token.is_canceled() {
             return;
@@ -3169,15 +3260,17 @@ fn throttle_streaming_decode(
         let current_position_ms = playback_position.load(Ordering::Relaxed).min(duration_ms);
         pcm.trim_before(current_position_ms, STREAM_PCM_RETAIN_BEHIND_MS);
         let buffered_until_ms = pcm.buffered_until_ms().min(duration_ms);
+        let extra = pcm.inner.0.lock().unwrap().extra_ms;
         let target_until_ms = current_position_ms
-            .saturating_add(STREAM_BUFFER_TARGET_MS)
+            .saturating_add(STREAM_BUFFER_TARGET_MS + extra)
             .min(duration_ms);
-        if target_until_ms >= duration_ms || buffered_until_ms < target_until_ms {
+        if target_until_ms >= duration_ms || (!full && buffered_until_ms < target_until_ms) {
             return;
         }
 
+        full = true;
         let resume_until_ms = current_position_ms
-            .saturating_add(STREAM_BUFFER_RESUME_MS)
+            .saturating_add(STREAM_BUFFER_RESUME_MS + extra)
             .min(duration_ms);
         if buffered_until_ms <= resume_until_ms {
             return;
@@ -3667,6 +3760,7 @@ pub(crate) mod tests {
                 .unwrap()[1]
                 / PIECE as u64;
             let client = Client {
+                policy: Default::default(),
                 tx,
                 wake: Default::default(),
             };
@@ -3716,6 +3810,7 @@ pub(crate) mod tests {
         bytes.set_total(Some(descriptor.info.length));
         let download = tokio::spawn(download_local_bytes(
             Client {
+                policy: Default::default(),
                 tx,
                 wake: Default::default(),
             },
@@ -3723,6 +3818,7 @@ pub(crate) mod tests {
             bytes.clone(),
         ));
         let mut session = StreamingSession {
+            catchup: Default::default(),
             opening: None,
             decoder_operation: None,
             session_id: "session".into(),
@@ -4148,6 +4244,7 @@ pub(crate) mod tests {
         let store = Arc::new(Mutex::new(local_audio::Store::default()));
         store.lock().unwrap().source(&d, s);
         let client = Client {
+            policy: Default::default(),
             tx,
             wake: Default::default(),
         };

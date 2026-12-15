@@ -85,6 +85,9 @@ impl StreamMuxer for Counted<StreamMuxerBox> {
 }
 
 pub(in crate::backend) struct Meter {
+    // Process totals for occasional diagnostic comparisons. The first pair is
+    // physical stream traffic, the second is completed logical media payload.
+    pub(super) totals: [u64; 4],
     streams: Registry,
     audio: BTreeMap<Route, [u64; 2]>,
     last: Instant,
@@ -96,6 +99,7 @@ impl Meter {
     pub(in crate::backend) fn new() -> Self {
         let now = Instant::now();
         Self {
+            totals: [0; 4],
             streams: Default::default(),
             audio: Default::default(),
             last: now,
@@ -153,7 +157,17 @@ impl Meter {
         self.last = now;
         let mut rates = BTreeMap::new();
         let mut streams = self.streams.lock().unwrap();
-        streams.retain(|_, c| Arc::strong_count(c) > 1);
+        streams.retain(|route, c| {
+            if Arc::strong_count(c) > 1 {
+                return true;
+            }
+            // Preserve the tail of a closed socket in the journal totals.
+            if route.1.is_none() {
+                self.totals[0] += c[0].load(Ordering::Relaxed);
+                self.totals[1] += c[1].load(Ordering::Relaxed);
+            }
+            false
+        });
         self.windows.retain(|r, _| streams.contains_key(r));
         for (&route, counts) in streams.iter() {
             let [audio_rx, audio_tx] = self.audio.get(&route).copied().unwrap_or_default();
@@ -163,6 +177,10 @@ impl Meter {
                 audio_rx,
                 audio_tx,
             ];
+            if route.1.is_none() {
+                self.totals[0] += bytes[0];
+                self.totals[1] += bytes[1];
+            }
             let window = self.windows.entry(route).or_default();
             window.push_back((elapsed, bytes));
             while window.len() > 3 {
@@ -181,6 +199,10 @@ impl Meter {
                     audio_tx: rate(3),
                 },
             );
+        }
+        for [rx, tx] in self.audio.values() {
+            self.totals[2] += rx;
+            self.totals[3] += tx;
         }
         self.audio.clear();
         Some(rates)
@@ -217,6 +239,7 @@ impl Network {
             let mut address = reservation.endpoints[reservation.next_endpoint].clone();
             address.pop(); // The relay ID is already exposed separately.
             relays.push(RelayTraffic {
+                capacity: self.balance.advertised(peer, now),
                 peer: peer.to_string(),
                 reference: crate::diagnostics::short_ref(peer),
                 endpoint: address.to_string(),
@@ -230,6 +253,7 @@ impl Network {
             .into_iter()
             .map(|((peer, relay), rates)| PeerTraffic {
                 peer: peer.to_string(),
+                paths: self.balance.paths(peer, relay, &self.media),
                 relay: relay.map(|r| r.to_string()),
                 rates,
             })
@@ -277,6 +301,7 @@ mod tests {
         assert_eq!(rates[&tunnel].tx, 320);
         assert_eq!(rates[&tunnel].audio_tx, 300);
         assert_eq!(rates[&socket].tx, 380);
+        assert_eq!(meter.totals, [500, 380, 0, 300]);
         drop(b);
         let rates = meter.sample(start + sec * 2).unwrap();
         assert!(!rates.contains_key(&tunnel));
@@ -285,7 +310,9 @@ mod tests {
         let rates = meter.sample(start + sec * 4).unwrap();
         assert_eq!(rates[&direct], TrafficRates::default());
         assert_eq!(rates[&socket], TrafficRates::default());
+        c.write_all(&buf[..20]).await.unwrap();
         drop((a, c));
         assert!(meter.sample(start + sec * 5).unwrap().is_empty());
+        assert_eq!(meter.totals, [500, 400, 0, 300]);
     }
 }

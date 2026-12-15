@@ -46,6 +46,8 @@ Run a minimal public relay plus rendezvous node on a reachable host:
 cargo run --bin light-ear-relay -- --port 4001 --identity-file ./relay.key
 ```
 
+To advertise an aggregate forwarding capacity, add `--max-bandwidth-mbps 20.5` (decimal Mbps). This hint helps peers choose routes and leaves the relay unthrottled. Without the option the relay reports its highest five-second forwarding rate in the last ten minutes, or unknown until traffic has been measured. The dashboard and desktop topology show the current load and the source of the estimate.
+
 The relay creates a random Ed25519 key on first use. On restart it reads the same file and keeps its Peer ID. The default path is `relay.key` in the working directory. For a service, use an absolute path in an existing private, persistent directory owned by the service account. Give each relay its own file. A missing file creates a new identity, so back up the key securely and restore it before starting a replacement server.
 
 The file contains private key material. Never share it with clients or put it in source control. The relay creates files with mode `0600` on Linux and macOS and an owner-only access list on Windows. It refuses to overwrite corrupt or overly permissive files. Restore a known-good backup if a file is damaged.
@@ -90,6 +92,8 @@ Disable mDNS               Disable LAN discovery
 ```
 
 ## Desktop frontend
+
+Building the Rust client requires CMake and a native C/C++ toolchain. The project builds a static copy of libopus through `opus2`. Bundles include the [Opus license notices](docs/licenses/OPUS-NOTICE.txt).
 
 The Tauri desktop UI is a React/Vite app under `desktop/`. Run the frontend preview from the repository root when iterating on UI only:
 
@@ -146,7 +150,9 @@ Hover over a clipped title in the player or queue to read it in full. A popup co
 
 If a Bilibili or NetEase Music track fails to open, the listener can request audio from room members who have already buffered it. This also works when the person who queued the track cannot download it. Both sides need a client that supports peer audio for that service. Bilibili can also retry another server for the same stream.
 
-Peer audio uses the media upload limit in Settings and needs about 188 KiB/s per distinct stream. If nobody has the requested passage, the listener reports that it is waiting for a source. The usual 12-second readiness window and room majority still govern playback.
+Full-quality room audio uses about 188 KiB/s (1.536 Mbps) per distinct stream. The listener adjusts buffering and combines direct and relayed paths as needed. When those paths still fall short, updated clients can switch just that listener to signed stereo Opus at about 128 kbps. Each new song starts at full quality. Local imports always use the original signed file. The device upload limit in Settings applies across listeners.
+
+**Settings → Media transfer** compares useful audio received over the last three seconds with the required rate. For example, 103 / 188 KiB/s means a shortfall of 85 KiB/s. Topology also includes other transport traffic, including redundant responses. If nobody holds the requested passage, the listener waits for a source. The room still starts when a strict majority has buffered 12 seconds. Slower listeners join at the current position.
 
 The resolver first prefers DASH audio and falls back to single-file `durl` media when needed. If WBI playurl returns HTTP 412, or a successful playurl response has no usable media URL, the backend tries the legacy playurl endpoint before reporting failure.
 
@@ -154,7 +160,7 @@ Queue enqueue is immediate and always appends. Moving tracks always opens a vote
 
 ## Manual smoke test
 
-Use `docs/test-report-audit.md` to see how the real-world test report maps to current implementation and automated coverage. Use `docs/manual-smoke-test.md` for repeatable multi-peer testing. The smoke test covers a three-person room with one relay-only peer, one direct-capable peer, and one slower peer, including chat/history sync, queue votes, playback readiness, direct promotion failure, relay fallback, duplicate display names, IME input, peer overview, and status log checks.
+Use `docs/test-report-audit.md` to see how the real-world test report maps to current implementation and automated coverage. Use `docs/manual-smoke-test.md` for repeatable multi-peer testing. The [seven-person scenario](docs/manual-smoke-test.md#seven-person-adaptive-listening) exercises adaptive delivery, mixed client versions and relay capacity. The quick smoke test covers a three-person room with one relay-only peer, one direct-capable peer, and one slower peer, including chat/history sync, queue votes, playback readiness, direct promotion failure, relay fallback, duplicate display names, IME input, peer overview, and status log checks.
 
 ## Credits
 

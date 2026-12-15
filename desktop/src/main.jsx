@@ -27,6 +27,7 @@ import {
   X,
 } from "lucide-react";
 import "./styles.css";
+import { deliveryLabel } from "./topology.js";
 import TopologyDialog from "./TopologyDialog.jsx";
 import StatusLog from "./StatusLog.jsx";
 import SettingsDialog from "./SettingsDialog.jsx";
@@ -889,8 +890,9 @@ function PlayerDock({
           <span className={`pill ${playback?.playing ? "playing" : playback ? "paused" : "neutral"}`}>
             {preparing ? "buffering" : playback ? (playback.playing ? "playing" : "paused") : "standing by"}
           </span>
+          {media?.representation?.includes("-opus-") && <span className="pill" title="Lower bitrate for this listener only">Opus · 128 kbps</span>}
           {media?.waiting && <span role="status" className="pill buffering">Waiting for an audio source</span>}
-          {media?.shortfall_kib_s > 0 && <span className="pill buffering">Audio delivery is {media.shortfall_kib_s} KiB/s below the track bitrate</span>}
+          {media?.shortfall_kib_s > 0 && <span className="pill buffering">{deliveryLabel(media)}</span>}
           {bufferLabel && <span className="pill buffering">{bufferLabel}</span>}
           {!bufferLabel && cacheLabel && <span className="pill buffering">{cacheLabel}</span>}
           {!preparing && <span>{playback ? `leader ${leaderName}` : "no track selected"}</span>}

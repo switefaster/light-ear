@@ -241,10 +241,23 @@ pub struct PeerTraffic {
     pub peer: String,
     pub relay: Option<String>,
     pub rates: TrafficRates,
+    pub paths: Vec<MediaPath>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaPath {
+    pub connection: String,
+    pub rtt_ms: Option<u64>,
+    pub verified_bps: u64,
+    pub foreground_bps: u64,
+    pub queued_bytes: u64,
+    pub flush_ms: Option<u64>,
+    pub failures: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelayTraffic {
+    pub capacity: Option<crate::relay_capacity::Report>,
     pub peer: String,
     pub reference: String,
     pub endpoint: String,
@@ -276,6 +289,13 @@ pub enum FrontendEvent {
         worst_receiver_p95_ms: Option<u64>,
         waiting: bool,
         shortfall_kib_s: Option<u64>,
+        received_bps: u64,
+        required_bps: u64,
+        ahead_ms: u64,
+        suppliers: usize,
+        representation: Option<String>,
+        upload_limited: bool,
+        duplicate_bytes: u64,
     },
     NetworkMetrics {
         received_bytes: BTreeMap<String, [u64; 2]>,
@@ -466,6 +486,8 @@ pub enum WireMessage {
 pub enum NetworkCommand {
     #[cfg(test)]
     TestPlayback(tokio::sync::oneshot::Sender<Option<PlaybackState>>),
+    #[cfg(test)]
+    TestWithoutMediaTrees,
     #[cfg(test)]
     TestMediaClient(tokio::sync::oneshot::Sender<crate::local_audio::Client>),
     #[cfg(test)]

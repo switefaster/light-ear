@@ -101,6 +101,19 @@ export function localRates(traffic) {
   return rates;
 }
 
+export function deliveryLabel(media) {
+  if (!media?.required_bps) return "";
+  const kib = n => Math.round(n / 1024);
+  const rate = `Receiving ${kib(media.received_bps)} / ${kib(media.required_bps)} KiB/s`;
+  return media.shortfall_kib_s ? rate + ` · ${media.shortfall_kib_s} KiB/s below required rate` : rate;
+}
+
+export function capacityLabel(report) {
+  if (!report?.capacity_bps) return "Unknown";
+  const source = report.configured ? "Configured" : "Observed peak";
+  return `${source} ${bitRate(report.capacity_bps)} · ${Math.round(100 * report.used_bps / report.capacity_bps)}% used`;
+}
+
 export function bitRate(bytes) {
   const bits = bytes * 8;
   if (bits >= 1e6) return Number((bits / 1e6).toFixed(2)) + " Mbps";

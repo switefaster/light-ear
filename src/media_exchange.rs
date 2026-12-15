@@ -20,6 +20,7 @@ use std::{
 
 type Inner = rr::Behaviour<Codec>;
 type Action = ToSwarm<rr::Event<Request, Option<Piece>>, THandlerInEvent<Inner>>;
+pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 pub(in crate::backend) struct Exchange {
@@ -29,12 +30,18 @@ pub(in crate::backend) struct Exchange {
 
 fn exchange() -> Inner {
     rr::Behaviour::new(
-        [(
-            StreamProtocol::new("/light-ear/media/1"),
-            rr::ProtocolSupport::Full,
-        )],
+        [
+            (
+                StreamProtocol::new("/light-ear/media/2"),
+                rr::ProtocolSupport::Full,
+            ),
+            (
+                StreamProtocol::new("/light-ear/media/1"),
+                rr::ProtocolSupport::Full,
+            ),
+        ],
         rr::Config::default()
-            .with_request_timeout(Duration::from_secs(10))
+            .with_request_timeout(REQUEST_TIMEOUT)
             .with_max_concurrent_streams(96),
     )
 }

@@ -12,15 +12,19 @@ use std::{
 use clap::Parser;
 use futures::StreamExt;
 use libp2p::{
-    Multiaddr, PeerId, SwarmBuilder, identify, noise, ping, relay, rendezvous,
+    Multiaddr, PeerId, identify, noise, ping, relay, rendezvous,
     swarm::{NetworkBehaviour, SwarmEvent},
     tcp, yamux,
 };
 use serde::Serialize;
 use tracing_subscriber::EnvFilter;
 
+#[path = "light-ear-relay/bandwidth.rs"]
+mod bandwidth;
 #[path = "light-ear-relay/identity_file.rs"]
 mod identity_file;
+#[path = "../relay_capacity.rs"]
+mod relay_capacity;
 
 const EVENT_LOG_LIMIT: usize = 80;
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(2);
@@ -49,10 +53,15 @@ struct Cli {
 
     #[arg(long)]
     no_web: bool,
+
+    /// Advertised aggregate forwarding capacity (decimal Mbps). Does not throttle traffic.
+    #[arg(long,value_parser=bandwidth::parse_mbps)]
+    max_bandwidth_mbps: Option<u64>,
 }
 
 #[derive(NetworkBehaviour)]
 struct RelayBehaviour {
+    capacity: relay_capacity::Exchange,
     relay: relay::Behaviour,
     rendezvous: rendezvous::server::Behaviour,
     identify: identify::Behaviour,
@@ -64,6 +73,7 @@ type SharedTopology = Arc<RwLock<TopologyState>>;
 #[derive(Debug)]
 struct TopologyState {
     local_peer_id: String,
+    capacity: relay_capacity::Report,
     started_at_millis: u128,
     updated_at_millis: u128,
     listen_addresses: BTreeSet<String>,
@@ -94,6 +104,7 @@ struct RendezvousRegistrationState {
 #[derive(Debug, Clone, Serialize)]
 struct TopologySnapshot {
     local_peer_id: String,
+    capacity: relay_capacity::Report,
     started_at_millis: u128,
     updated_at_millis: u128,
     listen_addresses: Vec<String>,
@@ -134,6 +145,7 @@ impl TopologyState {
         let now = now_millis();
         Self {
             local_peer_id: local_peer_id.to_string(),
+            capacity: Default::default(),
             started_at_millis: now,
             updated_at_millis: now,
             listen_addresses: BTreeSet::new(),
@@ -147,6 +159,7 @@ impl TopologyState {
     fn snapshot(&self) -> TopologySnapshot {
         TopologySnapshot {
             local_peer_id: self.local_peer_id.clone(),
+            capacity: self.capacity,
             started_at_millis: self.started_at_millis,
             updated_at_millis: self.updated_at_millis,
             listen_addresses: self.listen_addresses.iter().cloned().collect(),
@@ -307,40 +320,36 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let cli = Cli::parse();
     let local_key = identity_file::load_or_create(&cli.identity_file)?;
-    let mut swarm = SwarmBuilder::with_existing_identity(local_key)
-        .with_tokio()
-        .with_tcp(
-            tcp::Config::default(),
-            noise::Config::new,
-            yamux::Config::default,
-        )?
-        .with_quic()
-        .with_behaviour(|key| {
-            let local_peer_id = key.public().to_peer_id();
-            RelayBehaviour {
-                relay: relay::Behaviour::new(
-                    local_peer_id,
-                    relay::Config {
-                        // 0 disables the byte cap in libp2p-relay; duration still needs a
-                        // positive timeout because 0 would fire the circuit timer immediately.
-                        max_circuit_duration: RELAY_MAX_CIRCUIT_DURATION,
-                        max_circuit_bytes: RELAY_MAX_CIRCUIT_BYTES,
-                        ..Default::default()
-                    },
-                ),
-                rendezvous: rendezvous::server::Behaviour::new(
-                    rendezvous::server::Config::default(),
-                ),
-                identify: identify::Behaviour::new(identify::Config::new(
-                    "/light-ear-relay/0.1.0".to_string(),
-                    key.public(),
-                )),
-                ping: ping::Behaviour::default(),
-            }
-        })?
-        .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(SWARM_IDLE_CONNECTION_TIMEOUT))
-        .build();
-
+    let mut meter = bandwidth::Window::new(cli.max_bandwidth_mbps);
+    let transport = bandwidth::transport(&local_key, meter.counter.clone())?;
+    let key = &local_key;
+    let local_peer_id = key.public().to_peer_id();
+    let behaviour = RelayBehaviour {
+        capacity: relay_capacity::exchange(libp2p::request_response::ProtocolSupport::Inbound),
+        relay: relay::Behaviour::new(
+            local_peer_id,
+            relay::Config {
+                // 0 disables the byte cap in libp2p-relay; duration still needs a
+                // positive timeout because 0 would fire the circuit timer immediately.
+                max_circuit_duration: RELAY_MAX_CIRCUIT_DURATION,
+                max_circuit_bytes: RELAY_MAX_CIRCUIT_BYTES,
+                ..Default::default()
+            },
+        ),
+        rendezvous: rendezvous::server::Behaviour::new(rendezvous::server::Config::default()),
+        identify: identify::Behaviour::new(identify::Config::new(
+            "/light-ear-relay/0.1.0".to_string(),
+            key.public(),
+        )),
+        ping: ping::Behaviour::default(),
+    };
+    let mut swarm = libp2p::Swarm::new(
+        transport,
+        behaviour,
+        local_peer_id,
+        libp2p::swarm::Config::with_tokio_executor()
+            .with_idle_connection_timeout(SWARM_IDLE_CONNECTION_TIMEOUT),
+    );
     let local_peer_id = *swarm.local_peer_id();
     println!("local peer id: {local_peer_id}");
     let topology = Arc::new(RwLock::new(TopologyState::new(local_peer_id)));
@@ -372,8 +381,36 @@ async fn main() -> Result<(), Box<dyn Error>> {
         println!("external address: {display_address}");
     }
 
+    let mut report = relay_capacity::Report {
+        configured: cli.max_bandwidth_mbps.is_some(),
+        capacity_bps: cli.max_bandwidth_mbps,
+        ..Default::default()
+    };
+    let mut timer = tokio::time::interval(Duration::from_secs(1));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    timer.tick().await;
     loop {
-        match swarm.select_next_some().await {
+        let event = tokio::select! {
+            _=timer.tick()=>{
+                report=meter.tick(std::time::Instant::now());
+                update_topology(&topology,|s|s.capacity=report);
+                continue;
+            }
+            event=swarm.select_next_some()=>event
+        };
+        match event {
+            SwarmEvent::Behaviour(RelayBehaviourEvent::Capacity(event)) => {
+                if let libp2p::request_response::Event::Message {
+                    message: libp2p::request_response::Message::Request { channel, .. },
+                    ..
+                } = event
+                {
+                    let _ = swarm
+                        .behaviour_mut()
+                        .capacity
+                        .send_response(channel, report);
+                }
+            }
             SwarmEvent::NewListenAddr { address, .. } => {
                 let display_address = ensure_peer_id(address, local_peer_id);
                 update_topology(&topology, |topology| {
@@ -904,6 +941,7 @@ const DASHBOARD_HTML: &str = r###"<!doctype html>
       </div>
     </header>
 
+    <p id="bandwidth"></p>
     <section class="stats" aria-label="topology counters">
       <div class="stat"><div class="label">Connected peers</div><div class="value" id="peerCount">0</div></div>
       <div class="stat"><div class="label">Rendezvous registrations</div><div class="value" id="registrationCount">0</div></div>
@@ -974,6 +1012,11 @@ const DASHBOARD_HTML: &str = r###"<!doctype html>
     function render(data) {
       document.getElementById("health").textContent = "online";
       document.getElementById("updated").textContent = "updated " + time(data.updated_at_millis);
+      const c = data.capacity;
+      const mbps = n => (n / 125000).toFixed(2) + " Mbps";
+      document.getElementById("bandwidth").textContent = "Forwarding " + mbps(c.used_bps) + " · " +
+        (c.capacity_bps ? (c.configured ? "Configured capacity " : "Observed peak ") + mbps(c.capacity_bps) +
+        " · " + Math.round(c.used_bps * 100 / c.capacity_bps) + "% used" : "Capacity unknown");
       document.getElementById("peerCount").textContent = data.connected_peers.length;
       document.getElementById("registrationCount").textContent = data.rendezvous_registrations.length;
       document.getElementById("namespaceCount").textContent = new Set(data.rendezvous_registrations.map(reg => reg.namespace)).size;

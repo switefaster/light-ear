@@ -102,6 +102,7 @@ pub struct BackendConfig {
 
 #[derive(NetworkBehaviour)]
 struct Behaviour {
+    capacity: crate::relay_capacity::Exchange,
     media: overlay::transfer::Exchange,
     directory: overlay::Exchange,
     alternate: Observed,
@@ -510,6 +511,9 @@ async fn run_network_with_output(
     };
 
     let behaviour = Behaviour {
+        capacity: crate::relay_capacity::exchange(
+            libp2p::request_response::ProtocolSupport::Outbound,
+        ),
         media: Default::default(),
         directory: overlay::Exchange::new(
             [(
@@ -840,6 +844,8 @@ async fn run_network_with_output(
                 #[cfg(test)]
                 Some(NetworkCommand::TestPlayback(reply)) => {let _=reply.send(music.playback_state().cloned());}
                 #[cfg(test)]
+                Some(NetworkCommand::TestWithoutMediaTrees)=>{swarm.media.no_tree=true;}
+                #[cfg(test)]
                 Some(NetworkCommand::TestMediaClient(tx))=>{let _=tx.send(swarm.media.client.clone());}
                 #[cfg(test)]
                 Some(NetworkCommand::TestEnableMixer(media_url)) => {
@@ -883,6 +889,7 @@ async fn run_network_with_output(
                     imports.clear();
                     if let Some(old)=swarm.room.clone(){swarm.media.retain_room(&old,&Default::default());}
                     let limit=swarm.media.limit;
+                    swarm.release_assistance();
                     swarm.media=Default::default();swarm.media.limit=limit;
                     local_media = LocalMediaResolver {
                         pieces: Some(swarm.media.client.clone()),
@@ -1458,6 +1465,7 @@ async fn run_network_with_output(
                 while let Ok(need) = swarm.media.needs.try_recv() {
                     swarm.media_need(need);
                 }
+                swarm.update_delivery(audio_player.as_ref());
                 swarm.media_tick(&ui).await;
                 if let Some(player) = audio_player.as_mut() {
                     let playing_session = music.playback_state()
@@ -1977,7 +1985,7 @@ fn reconcile_media_references(
                     .active()
                     .and_then(|o| o.state.track.as_ref()),
             )
-            .filter_map(|t| crate::buffered_audio::reference(&room, t))
+            .flat_map(|t| crate::buffered_audio::references(&room, t))
             .collect::<HashSet<_>>();
         if refs != swarm.media.refs {
             swarm.media.retain_room(&room, &refs);
@@ -2209,6 +2217,7 @@ async fn handle_swarm_event(
                 rendezvous_nodes.insert(id);
             }
             if !rendezvous_nodes.contains(&peer_id) {
+                swarm.path_connected(connection_id, endpoint.get_remote_address());
                 swarm.link(peer_id, connection_id, Some(!is_relayed));
             }
             let mut effects = connections.connection_established(
@@ -2300,6 +2309,10 @@ async fn handle_swarm_event(
                 endpoint.is_relayed() || is_relay_address(endpoint.get_remote_address());
             if was_relayed && cause.is_some() {
                 swarm.circuit_failed(connection_id);
+            }
+            swarm.path_closed(connection_id);
+            if num_established == 0 {
+                swarm.forget_media_peer(peer_id);
             }
             swarm.link(peer_id, connection_id, None);
             let mut effects =
@@ -2466,10 +2479,12 @@ async fn handle_swarm_event(
             let effects = connections.learn_direct_addresses(peer_id, [address], Instant::now());
             apply_connection_effects(swarm, connections, ui, rendezvous_nodes, effects).await;
         }
-        SwarmEvent::Behaviour(BehaviourEvent::Identify(
-            identify::Event::Received { peer_id, info, .. }
-            | identify::Event::Pushed { peer_id, info, .. },
-        )) => {
+        SwarmEvent::Behaviour(BehaviourEvent::Identify(identify::Event::Received {
+            peer_id,
+            info,
+            ..
+        })) => {
+            swarm.media_identified(peer_id, &info);
             let effects =
                 connections.learn_direct_addresses(peer_id, info.listen_addrs, Instant::now());
             apply_connection_effects(swarm, connections, ui, rendezvous_nodes, effects).await;
@@ -2689,6 +2704,7 @@ async fn handle_swarm_event(
         SwarmEvent::Behaviour(BehaviourEvent::Media(e)) => {
             swarm.media_event(e, ctx.audio_player.as_ref())
         }
+        SwarmEvent::Behaviour(BehaviourEvent::Capacity(e)) => swarm.capacity_event(e),
         SwarmEvent::Behaviour(BehaviourEvent::Directory(e)) => swarm.exchange(e),
         SwarmEvent::Behaviour(BehaviourEvent::Ping(e)) => swarm.ping(e),
         SwarmEvent::Behaviour(
@@ -2768,7 +2784,7 @@ async fn handle_swarm_event(
                 send_status(ui, event.cause(error)).await;
                 return;
             }
-            if swarm.retry_relay(connection_id) {
+            if swarm.path_closed(connection_id) || swarm.retry_relay(connection_id) {
                 return;
             }
             if let Some(peer_id) = peer_id {
@@ -8068,8 +8084,6 @@ async fn apply_remote_playback_state(
 ) -> Result<()> {
     let now = current_timestamp_micros();
     let desired_position = playback_position_ms(state, now);
-    let should_play = playback_should_be_audible(state, now);
-
     if state.track.is_none() {
         if let Some(player) = audio_player.as_mut() {
             player.stop();
@@ -8129,27 +8143,8 @@ async fn apply_remote_playback_state(
                     desired_position,
                 )?;
             } else {
-                let current_position = player.position_ms(now);
-                let drift = current_position.abs_diff(desired_position);
-                if drift > MUSIC_DRIFT_SEEK_THRESHOLD_MS || (should_play && !player.is_playing()) {
-                    if !player.start_prepared_stream(
-                        &state.session_id,
-                        &track.track_id,
-                        desired_position,
-                        should_play,
-                    )? {
-                        local_media.prepare_stream(
-                            player,
-                            client,
-                            None,
-                            state.session_id.clone(),
-                            track,
-                            desired_position,
-                        )?;
-                    }
-                } else {
-                    player.set_playing(should_play, now)?;
-                }
+                // Periodic snapshots and local clock ticks must use the same catch-up path.
+                sync_loaded_player_to_state(audio_player, state, now)?;
             }
         }
     }
@@ -9420,6 +9415,68 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn off_tree_members_recover_missing_piece_and_share_the_device_limit() {
+        let (mut owner, _, addr) = listen_test_peer("owner", "music", vec![]).await;
+        let (mut a, aid, _) = listen_test_peer("a", "music", vec![addr.clone()]).await;
+        let (mut b, bid, _) = listen_test_peer("b", "music", vec![addr]).await;
+        for p in [&mut owner, &mut a, &mut b] {
+            wait_for_peer_count(p, 2).await;
+            // Keep the signed directory and both gossip trees running while
+            // making their ordinary media routes unavailable.
+            p.commands
+                .send(NetworkCommand::TestWithoutMediaTrees)
+                .await
+                .unwrap();
+        }
+        owner
+            .commands
+            .send(NetworkCommand::MediaUploadLimit(768))
+            .await
+            .unwrap();
+        let file = crate::local_audio::tests::wav(600);
+        let d = import_test_audio(&mut owner, &file, "music").await;
+        let ca = test_media_client(&a).await;
+        let cb = test_media_client(&b).await;
+        let first = time::timeout(Duration::from_secs(20), async {
+            tokio::join!(ca.fetch(&d, 0, false), cb.fetch(&d, 0, false))
+        })
+        .await
+        .expect("a signed member with a copy should be discovered");
+        assert!(first.0.unwrap().valid(&d, 0) && first.1.unwrap().valid(&d, 0));
+        let start = Instant::now();
+        let transfers = futures::stream::iter(1..=48)
+            .map(|i| {
+                let client = if i % 2 == 1 { &ca } else { &cb };
+                client.fetch(&d, i, false)
+            })
+            .buffer_unordered(8);
+        let data = time::timeout(Duration::from_secs(30), transfers.collect::<Vec<_>>())
+            .await
+            .unwrap();
+        assert!(data.iter().all(|p| p.is_ok()));
+        let elapsed = start.elapsed();
+        let total = 48 * crate::local_audio::PIECE;
+        assert!(total as f64 <= (elapsed.as_secs_f64() + 0.3) * 768. * 1024.);
+        owner
+            .recv_matching(Duration::from_secs(10), |e| match e {
+                UiEvent::LocalTraffic { peers, .. } => {
+                    let uploads = peers
+                        .iter()
+                        .filter(|p| p.peer == aid.to_string() || p.peer == bid.to_string())
+                        .map(|p| p.rates.audio_tx)
+                        .filter(|rate| *rate > 0)
+                        .collect::<Vec<_>>();
+                    (uploads.len() == 2 && uploads.iter().sum::<u64>() > 256 * 1024).then_some(())
+                }
+                _ => None,
+            })
+            .await;
+        for p in [owner, a, b] {
+            p.abort();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn direct_mp3_seek_transfers_only_target_pieces() {
         use crate::local_audio::{PIECE, tests::long_mp3};
         let (mut owner, owner_id, address) = listen_test_peer("owner", "music", vec![]).await;
@@ -9494,7 +9551,86 @@ mod tests {
         check_peer_audio(PeerAudioCase::NeteaseRequester).await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn slow_listener_uses_signed_opus_without_restarting_the_room() {
+        check_peer_audio(PeerAudioCase::SlowListener).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_one_mbps_circuits_sustain_full_quality_together() {
+        check_peer_audio(PeerAudioCase::Striped).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn high_latency_pcm_increases_concurrency_and_keeps_decoder() {
+        check_peer_audio(PeerAudioCase::HighLatency).await;
+    }
+
+    // Delay a TCP byte stream without serializing writes behind the delay.
+    // A full request window should still use the entire link.
+    async fn delayed_direct(endpoint: Multiaddr) -> (Multiaddr, JoinHandle<()>) {
+        use libp2p::multiaddr::Protocol;
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::{TcpListener, TcpStream},
+        };
+        let port = endpoint
+            .iter()
+            .find_map(|p| {
+                if let Protocol::Tcp(port) = p {
+                    Some(port)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!(
+            "/ip4/127.0.0.1/tcp/{}/p2p/{}",
+            listener.local_addr().unwrap().port(),
+            peer_id_from_multiaddr(&endpoint).unwrap()
+        )
+        .parse()
+        .unwrap();
+        let task = tokio::spawn(async move {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut remote = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let (mut up, mut send) = client.split();
+            let (mut down, mut forward) = remote.split();
+            let (tx, mut rx) = mpsc::channel::<(Instant, Vec<u8>)>(256);
+            let read = async {
+                let mut buf = [0; 16384];
+                while let Ok(n) = down.read(&mut buf).await {
+                    if n == 0
+                        || tx
+                            .send((
+                                Instant::now() + Duration::from_millis(320),
+                                buf[..n].to_vec(),
+                            ))
+                            .await
+                            .is_err()
+                    {
+                        break;
+                    }
+                }
+            };
+            let write = async {
+                while let Some((due, data)) = rx.recv().await {
+                    time::sleep_until(due).await;
+                    if send.write_all(&data).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {_=read=>{},_=write=>{},_=tokio::io::copy(&mut up,&mut forward)=>{}}
+        });
+        (addr, task)
+    }
+
     enum PeerAudioCase {
+        HighLatency,
+        Striped,
+        SlowListener,
         Bilibili412,
         BilibiliAfterDeparture,
         NeteaseDownload,
@@ -9504,6 +9640,9 @@ mod tests {
     async fn check_peer_audio(case: PeerAudioCase) {
         use std::sync::Arc;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let latency = matches!(case, PeerAudioCase::HighLatency);
+        let striped = matches!(case, PeerAudioCase::Striped);
+        let slow = matches!(case, PeerAudioCase::SlowListener);
         let after_departure = matches!(case, PeerAudioCase::BilibiliAfterDeparture);
         let listener_leads = matches!(case, PeerAudioCase::NeteaseRequester);
         let netease = listener_leads || matches!(case, PeerAudioCase::NeteaseDownload);
@@ -9573,9 +9712,53 @@ mod tests {
                 }
             }
         });
-        let (mut donor, donor_id, direct) = listen_test_peer("donor", "music", vec![]).await;
-        let (mut listener, _, _) =
-            listen_test_peer("listener", "music", vec![direct.clone()]).await;
+        let mut delay_task = None;
+        let mut servers = Vec::new();
+        let (mut donor, donor_id, direct, mut listener) = if striped {
+            use libp2p::multiaddr::Protocol;
+            servers.push(shaped_relay().await);
+            servers.push(shaped_relay().await);
+            let config = |name: &str, peer| BackendConfig {
+                name: name.into(),
+                topic: "music".into(),
+                listen: vec!["/memory/1".parse().unwrap()],
+                peer,
+                relay: servers.iter().map(|s| s.0.clone()).collect(),
+                no_mdns: true,
+            };
+            let mut donor = test_network(config("donor", vec![]));
+            let id = wait_for_local_peer(&mut donor).await;
+            for (_, rate, _, _) in &servers {
+                donor.recv_matching(Duration::from_secs(15),|e|matches!(e,UiEvent::Log(e) if e.code=="network.listening" && e.details["circuit"]==true).then_some(())).await;
+                rate.store(1, Ordering::Relaxed);
+            }
+            let seeds = servers
+                .iter()
+                .map(|s| {
+                    s.0.clone()
+                        .with(Protocol::P2pCircuit)
+                        .with(Protocol::P2p(id))
+                })
+                .collect();
+            (
+                donor,
+                id,
+                Multiaddr::empty(),
+                test_network(config("listener", seeds)),
+            )
+        } else {
+            let (donor, id, direct) = listen_test_peer("donor", "music", vec![]).await;
+            let direct = if latency {
+                let (addr, task) = delayed_direct(direct).await;
+                delay_task = Some(task);
+                addr
+            } else {
+                direct
+            };
+            let (listener, _, _) =
+                listen_test_peer("listener", "music", vec![direct.clone()]).await;
+            (donor, id, direct, listener)
+        };
         wait_for_peer_count(&mut donor, 1).await;
         if after_departure {
             let (departing, _, _) = listen_test_peer("leaving", "music", vec![direct]).await;
@@ -9593,6 +9776,13 @@ mod tests {
                 .await;
             }
             departing.abort();
+        }
+        if slow {
+            donor
+                .commands
+                .send(NetworkCommand::MediaUploadLimit(104))
+                .await
+                .unwrap();
         }
         let audio = format!("http://{address}/audio");
         let primary = format!("http://{address}/primary");
@@ -9633,6 +9823,10 @@ mod tests {
             .send(NetworkCommand::EnqueueTestTrack(song))
             .await
             .unwrap();
+        let policy = test_media_client(&listener).await.policy;
+        let mut concurrency = 0;
+        let mut combined = false;
+        let mut opus = false;
         let mut blocked = false;
         let mut received = false;
         let mut ready = false;
@@ -9653,9 +9847,17 @@ mod tests {
         };
         listener
             .recv_matching(Duration::from_secs(80), |e| {
+                concurrency = concurrency.max(policy.lock().unwrap().concurrency);
                 let started = !listener_leads || observe_commit(&e);
                 match e {
                     UiEvent::Log(log) => match log.code.as_str() {
+                        "media.decoder_rebased" if latency => {
+                            panic!("a progressing high-latency decoder was reset")
+                        }
+                        "media.opus" => {
+                            assert!(slow,"unexpected quality switch after {direct_bytes} payload bytes, concurrency {concurrency}");
+                            opus = true;
+                        }
                         code if code == blocked_code => blocked = true,
                         code if code == received_code => received = true,
                         "playback.listener_failed" | "playback.leader_failed" => panic!("{log:?}"),
@@ -9666,10 +9868,24 @@ mod tests {
                     {
                         ready |= cache.buffered_until_ms >= media_cache::READY_WINDOW_MS;
                     }
+                    UiEvent::LocalTraffic { peers, .. } if striped => {
+                        let paths = peers
+                            .iter()
+                            .filter(|p| p.peer == donor_id.to_string() && p.relay.is_some())
+                            .flat_map(|p| &p.paths)
+                            .filter(|p| p.foreground_bps > 0)
+                            .collect::<Vec<_>>();
+                        eprintln!("PCM path rates (payload, verified, queued) {:?}", peers.iter().filter(|p|p.peer==donor_id.to_string())
+                            .map(|p|(p.rates.audio_rx,p.paths.iter().map(|p|(p.foreground_bps,p.queued_bytes)).collect::<Vec<_>>())).collect::<Vec<_>>());
+                        combined |= paths.len() == 2
+                            && paths.iter().map(|p| p.foreground_bps).sum::<u64>() >= 192000;
+                    }
                     UiEvent::MediaMetrics { neighbors, .. } => {
                         if let Some(stats) = neighbors.get(&donor_id.to_string()) {
                             direct_bytes = stats[1];
-                            assert_eq!(stats[2], 0);
+                            if !striped {
+                                assert_eq!(stats[2], 0);
+                            }
                         }
                     }
                     _ => {}
@@ -9678,11 +9894,20 @@ mod tests {
                     && blocked
                     && received
                     && ready
-                    && direct_bytes
-                        >= media_cache::READY_WINDOW_MS * crate::buffered_audio::BYTES_PER_MS)
-                    .then_some(())
+                    && (!striped || combined)
+                    && if slow {
+                        opus && direct_bytes > 0
+                    } else {
+                        direct_bytes
+                            >= media_cache::READY_WINDOW_MS * crate::buffered_audio::BYTES_PER_MS
+                    })
+                .then_some(())
             })
             .await;
+        assert_eq!(opus, slow);
+        if latency {
+            assert!(concurrency > 4, "pipeline stayed at {concurrency}");
+        }
         assert!(direct_bytes < 120_000 * crate::buffered_audio::BYTES_PER_MS);
         if !listener_leads {
             donor
@@ -9707,6 +9932,13 @@ mod tests {
         donor.abort();
         listener.abort();
         server_task.abort();
+        if let Some(task) = delay_task {
+            task.abort();
+        }
+        for (_, _, server, proxy) in servers {
+            server.abort();
+            proxy.abort();
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

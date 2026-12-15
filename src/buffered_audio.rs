@@ -12,8 +12,21 @@ pub(crate) const SLICE_MS: u64 = 250;
 pub(crate) const FRAMES_PER_MS: u64 = RATE as u64 / 1000;
 pub(crate) const BYTES_PER_MS: u64 = FRAMES_PER_MS * 4; // Stereo PCM16.
 
+const OPUS_BILIBILI: &str = "bilibili-opus-v1";
+const OPUS_NETEASE: &str = "netease-opus-v1";
+pub(crate) fn is_opus(format: &str) -> bool {
+    matches!(format, OPUS_BILIBILI | OPUS_NETEASE)
+}
+pub(crate) fn span(d: &Descriptor, at: u64) -> u64 {
+    if is_opus(&d.info.format) {
+        (1000 - at % 1000).min(d.info.duration_ms.saturating_sub(at))
+    } else {
+        slice_ms(at, d.info.duration_ms)
+    }
+}
+
 pub(crate) fn is_buffered_format(format: &str) -> bool {
-    matches!(format, BILIBILI | NETEASE)
+    matches!(format, BILIBILI | NETEASE) || is_opus(format)
 }
 
 // Only the shared identity is eligible. A listener's resolved CDN URL stays local.
@@ -31,6 +44,10 @@ pub(crate) fn format_for(track: &PlaybackTrack) -> Option<&'static str> {
 fn root(format: &str, room: &str, id: &str, duration: u64) -> Option<Hash> {
     // Preserve the original Bilibili hash domain for mixed-version rooms.
     let domain: &[u8] = match format {
+        OPUS_BILIBILI if valid_bilibili_id(id) => b"light-ear/bilibili-opus/1\0",
+        OPUS_NETEASE if crate::netease::song_id_from_track_id(id).is_some() => {
+            b"light-ear/netease-opus/1\0"
+        }
         BILIBILI if valid_bilibili_id(id) => b"light-ear/bilibili-pcm/1\0",
         NETEASE if crate::netease::song_id_from_track_id(id).is_some() => {
             b"light-ear/netease-pcm/1\0"
@@ -54,6 +71,97 @@ pub(crate) fn reference(room: &str, track: &PlaybackTrack) -> Option<Hash> {
         return (d.info.room == room).then_some(d.info.root);
     }
     root(format_for(track)?, room, &track.track_id, track.duration_ms)
+}
+
+pub(crate) fn opus_format(format: &str) -> Option<&'static str> {
+    match format {
+        BILIBILI => Some(OPUS_BILIBILI),
+        NETEASE => Some(OPUS_NETEASE),
+        _ => None,
+    }
+}
+pub(crate) fn references(room: &str, t: &PlaybackTrack) -> impl Iterator<Item = Hash> {
+    let alternate = format_for(t)
+        .and_then(opus_format)
+        .and_then(|fmt| root(fmt, room, &t.track_id, t.duration_ms));
+    reference(room, t).into_iter().chain(alternate)
+}
+pub(crate) fn compressed(d: &Descriptor, key: &identity::Keypair) -> Option<Descriptor> {
+    let mut i = d.info.clone();
+    let fmt = opus_format(&i.format)?;
+    i.format = fmt.into();
+    i.length = opus_length(i.duration_ms)?;
+    i.root = root(fmt, &i.room, i.buffered_track.as_ref()?, i.duration_ms)?;
+    Descriptor::signed(i, key).ok()
+}
+fn opus_length(duration: u64) -> Option<u64> {
+    (duration / 1000)
+        .checked_mul(opus_size(1000))?
+        .checked_add(opus_size(duration % 1000))
+}
+// Independent segments have a two-byte lookahead and fixed 20 ms packets.
+// Reserve one trailing packet to flush codec delay, including on partial seeks.
+const FRAME: usize = 960;
+const PACKET: usize = 320;
+fn opus_size(ms: u64) -> u64 {
+    if ms == 0 {
+        0
+    } else {
+        2 + (ms.div_ceil(20) + 1) * PACKET as u64
+    }
+}
+pub(crate) fn piece_size(d: &Descriptor, at: u64) -> u64 {
+    let ms = span(d, at);
+    if is_opus(&d.info.format) {
+        opus_size(ms)
+    } else {
+        ms * BYTES_PER_MS
+    }
+}
+pub(crate) fn encode_opus(pcm: &[u8], ms: u64) -> Option<Vec<u8>> {
+    if !(1..=1000).contains(&ms) || pcm.len() as u64 != ms * BYTES_PER_MS {
+        return None;
+    }
+    let mut encoder =
+        opus2::Encoder::new(RATE, opus2::Channels::Stereo, opus2::Application::Audio).ok()?;
+    encoder.set_bitrate(opus2::Bitrate::Bits(128000)).ok()?;
+    encoder.set_vbr(false).ok()?;
+    let delay = u16::try_from(encoder.get_lookahead().ok()?).ok()?;
+    if delay as usize > FRAME {
+        return None;
+    }
+    let mut bytes = vec![0; opus_size(ms) as usize];
+    bytes[..2].copy_from_slice(&delay.to_be_bytes());
+    let mut samples = pcm
+        .chunks_exact(2)
+        .map(|p| i16::from_le_bytes([p[0], p[1]]));
+    for packet in bytes[2..].chunks_exact_mut(PACKET) {
+        let input: [i16; FRAME * 2] = std::array::from_fn(|_| samples.next().unwrap_or_default());
+        if encoder.encode(&input, packet).ok()? != PACKET {
+            return None;
+        }
+    }
+    Some(bytes)
+}
+pub(crate) fn decode_opus(bytes: &[u8], ms: u64) -> Option<Vec<f32>> {
+    if !(1..=1000).contains(&ms) || bytes.len() != opus_size(ms) as usize {
+        return None;
+    }
+    let skip = u16::from_be_bytes([bytes[0], bytes[1]]) as usize;
+    if skip > FRAME {
+        return None;
+    }
+    let mut decoder = opus2::Decoder::new(RATE, opus2::Channels::Stereo).ok()?;
+    let mut out = Vec::with_capacity((ms as usize + 40) * 96);
+    for packet in bytes[2..].chunks_exact(PACKET) {
+        let mut samples = [0i16; FRAME * 2];
+        if decoder.decode(packet, &mut samples, false).ok()? != FRAME {
+            return None;
+        }
+        out.extend(samples.iter().map(|s| *s as f32 / 32768.0));
+    }
+    let first = skip * 2;
+    Some(out.get(first..first + ms as usize * 96)?.to_vec())
 }
 
 fn valid_bilibili_id(id: &str) -> bool {
@@ -98,7 +206,11 @@ pub(crate) fn valid_info(i: &AudioInfo) -> bool {
     root(&i.format, &i.room, id, i.duration_ms) == Some(i.root)
         && i.sample_rate == RATE
         && i.seek_points.is_empty()
-        && i.duration_ms.checked_mul(BYTES_PER_MS) == Some(i.length)
+        && (if is_opus(&i.format) {
+            opus_length(i.duration_ms)
+        } else {
+            i.duration_ms.checked_mul(BYTES_PER_MS)
+        }) == Some(i.length)
 }
 
 pub(crate) fn slice_ms(at: u64, duration: u64) -> u64 {

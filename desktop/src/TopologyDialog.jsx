@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronRight, Maximize, Minus, Plus, X } from "lucide-react";
-import { bitRate, buildTopology, linkTraffic, localRates } from "./topology.js";
+import { bitRate, capacityLabel, buildTopology, linkTraffic, localRates } from "./topology.js";
 
 function routeName(link) {
   if (link.direct && link.circuit) return "Direct + circuit";
@@ -37,14 +37,19 @@ function TrafficTable({ rows, label, relays = false }) {
       <caption>{label}</caption>
       <thead><tr><th>{relays ? "Relay" : "Route"}</th>
         <th>Down ↓</th><th>Up ↑</th><th>Audio ↓</th><th>Audio ↑</th>
-        {relays && <><th>RTT</th><th>Circuits</th><th>Status</th></>}
+        {relays ? <><th>RTT</th><th>Circuits</th><th>Status</th><th>Relay capacity</th></> :
+          <th title="Per connection, verified foreground audio over three seconds">Useful ↓ · RTT · Queued</th>}
       </tr></thead>
       <tbody>{rows.map(row => <tr key={row.peer + "/" + (row.relay ?? "")}>
         <th scope="row">{relays ? <><span title={row.endpoint}>{row.endpoint}</span>
           <small>{row.reference}</small></> : row.label}</th>
         <RateCells rates={row.rates} />
         {relays && <><td>{row.rtt_ms == null ? "—" : row.rtt_ms + " ms"}</td><td>{row.circuits}</td>
-          <td data-status={row.status}>{row.status}</td></>}
+          <td data-status={row.status}>{row.status}</td><td title={row.capacity ? "Forwarding " + bitRate(row.capacity.used_bps) : undefined}>{capacityLabel(row.capacity)}</td></>}
+        {!relays && <td>{row.paths?.map(p =>
+          <div key={p.connection} title={`Connection ${p.connection} · Busy rate ${bitRate(p.verified_bps)} · Send ${p.flush_ms ?? "—"} ms · ${p.failures} failures`}>
+            {bitRate(p.foreground_bps)} · {p.rtt_ms ?? "—"} ms · {Math.ceil(p.queued_bytes / 1024)} KiB
+          </div>)}</td>}
       </tr>)}</tbody>
     </table>
   </div>;

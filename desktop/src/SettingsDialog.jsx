@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { ArrowLeftRight, Headphones, LogOut, RefreshCw, ScrollText, Settings, Volume2, X } from "lucide-react";
+import { deliveryLabel } from "./topology.js";
 
 const sections = [
   { id: "audio", name: "Audio output", icon: Headphones },
@@ -142,6 +143,13 @@ function TransferSettings({ invoke, room, displayName }) {
       </div>
       {error && <p role="alert" className="setting-error">{error}</p>}
     </form>
+    {metrics?.required_bps > 0 && <>
+      <h4>Current audio</h4>
+      <p className="setting-note">{deliveryLabel(metrics)}</p>
+      <p className="setting-note">{metrics.representation} · {(metrics.ahead_ms / 1000).toFixed(1)} s buffered · {metrics.suppliers} active suppliers</p>
+      <p className="setting-note">The three-second delivery rate counts verified audio for this track. It can fall to zero when the buffer is full.</p>
+    </>}
+    {metrics?.upload_limited && <p className="setting-note">Uploads are waiting for the local rate limit.</p>}
     <h4>Peer traffic</h4>
     {metrics && <dl className="transfer-totals">
       <div><dt>Worst listener p95</dt><dd>{metrics.worst_receiver_p95_ms == null ? "—" : `${metrics.worst_receiver_p95_ms} ms`}</dd></div>

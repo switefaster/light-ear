@@ -15,7 +15,8 @@ connections when direct addresses become usable so relay traffic stays bounded.
 - `src/backend.rs`: main libp2p runtime, protocol message handling, history sync,
   queue sync, voting, playback state sync, relay-to-direct promotion.
 - `src/directory.rs`, `src/topology.rs`, `src/overlay.rs`, `src/observed_gossip.rs`: signed discovery, bridge detection, room forwarding trees and connection-level delivery observations.
-- `src/relay_balance.rs` ranks circuit dials per peer pair and checks replacement circuits using local latency, load and verified delivery observations.
+- `src/delivery.rs` controls local adaptive delivery, useful throughput, buffer targets, speculative work and quality recovery. `src/relay_balance.rs` assesses individual direct and circuit paths and ranks relay candidates. `src/media_assist.rs` owns availability hints and short-lived off-tree assistance.
+- `src/relay_capacity.rs` defines authenticated advisory reports. `src/bin/light-ear-relay/bandwidth.rs` counts forwarded egress once and maintains the rolling five-second peak over ten minutes. Keep `--max-bandwidth-mbps` advisory and separate from the device upload limit.
 - `src/traffic.rs` measures local libp2p streams. Relay socket rates already include circuit traffic. Keep live rates UI-only and leave legacy byte totals zero in locally signed presence.
 - `src/media_exchange.rs` scopes the existing media protocol to each connection. Pair each request ID with its connection ID, including errors and upload completions.
 - `src/core.rs`: shared protocol and UI-facing data types plus small utilities.
@@ -54,6 +55,7 @@ boundaries:
 - `cargo check --manifest-path src-tauri\Cargo.toml`
 - `npm.cmd run build`
 - `node --test desktop/src/topology.test.js` for local traffic display and accounting.
+- `cargo test --lib --locked two_one_mbps_circuits_sustain_full_quality_together` and `cargo test --lib --locked slow_listener_uses_signed_opus_without_restarting_the_room` exercise shaped routes and the signed fallback. Both desktop builds need CMake, a native compiler and the bundled Opus notices.
 - `cargo test --lib --locked three_relays_move_verified_pieces_off_a_congested_circuit` for automatic relay balancing with shaped loopback traffic.
 - Updater manifest generation: `node --test .github/scripts/updater-manifest.test.cjs`
 - AAC enhancement/release parity check: `cargo check --features fdk-aac-decoder`
@@ -88,8 +90,12 @@ Keep their real libp2p transports and run the full suite with both decoder confi
   and offline restarts of that version. Keep offline
   LAN startup available when the updater is unreachable and no update is known.
 - Local audio uses `src/local_audio.rs` for signed manifests, import, proofs, and temporary storage. `src/media_transfer.rs` serves verified 64 KiB pieces over reciprocal room-tree links. Keep native file paths local. Share the helper transit allowance with gossipsub and charge actual payload on the connection that carried it.
+- Foreign helpers receive queue removal and playback commit separately. Keep active transfers intact across that gap and defer cache pruning for one media request timeout. Keep lease checks immediate. Run `cargo test --lib --locked foreign_bridge` to check the handoff and exact byte counts.
 - Bilibili backups are local to one resolved rendition. Keep retries bounded and verify byte ranges and total length across CDN changes.
 - For Bilibili and NetEase Music, a failed lookup, opening download or initial decode can switch once to signed slices of already-decoded room audio before readiness. Retire both opening workers and discard partial PCM on a decoder switch. Preserve the operation ID and deadline. `src/buffered_audio.rs` binds each provider's format to its canonical track ID and `src/player/room_audio.rs` reads and serves the playback window. Serving a request must never seek the donor or trigger an upstream download. Keep room membership, track identity and signatures checked before admitting peer audio.
+- Keep the media v1 wire compatible. Only v2 negotiates inventory, temporary leases and Opus. Bind grants to an authenticated connection, a current signed room membership and a referenced track. Off-tree peers can only supply existing content. Exclude additional media-only links from forwarding edges and retain useful parallel circuits during direct promotion.
+- A struggling listener may switch from PCM to separately signed stereo Opus on Bilibili or NetEase only. Keep the same session, operation and deadline. Never supply decoded Opus as original PCM or transcode it again. Package `docs/licenses/OPUS-NOTICE.txt` with the desktop app.
+- Preserve the 12-second readiness window, majority timing and 90-second preparation bound. Clock snapshots and periodic sync share a catch-up path. Retain a progressing decoder and cancel obsolete demand on real seeks. Keep the adaptive room-audio pipeline between 4 and 16 requests.
 - Probe local file contents before choosing the descriptor format and seek index.
   The filename supplies the display title only. Bind each supported codec to its container.
 - For MP3 preparation, start at the signed audio-frame cue and overlap at most four required pieces in the decoded readiness window. A delayed pre-seek playback snapshot must preserve the follower's active decoder and its operation ID.
@@ -316,7 +322,7 @@ Keep their real libp2p transports and run the full suite with both decoder confi
 
 Use `docs/test-report-audit.md` to map report items to current code/test
 evidence, then use `docs/manual-smoke-test.md` for repeatable multi-peer
-testing. Prefer a three-person room: one relay-only peer, one direct-capable
+testing. For adaptive audio also run the seven-person scenario. For a quick smoke test use a three-person room with one relay-only peer, one direct-capable
 peer, and one slower or unstable peer. The run should verify chat/history sync,
 queue management rules, playback readiness, vote stability, relay fallback
 after direct promotion failure, peer overview, status log filtering, IME input,

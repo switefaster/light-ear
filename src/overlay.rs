@@ -499,7 +499,8 @@ impl Network {
         self.handoffs.entry(p).or_insert_with(Instant::now);
     }
     pub fn handoff_ready(&self, p: PeerId) -> bool {
-        self.room_path_confirmed()
+        !self.hold_circuit(p)
+            && self.room_path_confirmed()
             && !self.degraded(&p)
             && self
                 .direct_proof
@@ -518,6 +519,9 @@ impl Network {
         self.alternate_proof.remove(&peer);
         self.handoffs.remove(&peer);
         if let Some(direct) = direct {
+            if direct {
+                self.balance.direct(id, peer);
+            }
             self.routes
                 .entry(peer)
                 .or_default()
@@ -642,6 +646,7 @@ impl Network {
             let mut links: Vec<_> = self
                 .routes
                 .iter()
+                .filter(|(id, _)| !self.media_only(**id))
                 .map(|(id, links)| {
                     let direct = links.values().any(|(d, _)| *d);
                     Link {
@@ -927,6 +932,7 @@ impl Network {
                         self.probes.insert(ticket, (0, name.clone(), now, true));
                     }
                     if unused
+                        && !self.hold_circuit(p)
                         && self.room_path_confirmed()
                         && self
                             .alternate_proof
@@ -1460,7 +1466,7 @@ impl Network {
             && let Some(Payload::Room(wire)) = packet.as_ref().map(|p| &p.body)
             && validate_wire_source(wire, source).is_ok()
         {
-            self.observe_transit_audio(room, wire);
+            self.media.observe_transit_audio(room, wire, now);
         }
         self.lane(i)
             .report_message_validation_result(&id, &via, accept);

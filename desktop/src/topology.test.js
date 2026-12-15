@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { bitRate, buildTopology, linkTraffic, localRates } from "./topology.js";
+import { deliveryLabel, capacityLabel, bitRate, buildTopology, linkTraffic, localRates } from "./topology.js";
 
 test("relay totals exclude duplicate tunnel counts during a direct handoff", () => {
   const direct = {rx: 120, tx: 50, audio_rx: 100, audio_tx: 0};
@@ -23,6 +23,14 @@ test("local rates do not create edges or change the layout", () => {
   assert.equal(graph.nodes.get("other").reachable, false);
   assert.deepEqual(graph.adjacency.get("me"), ["relay"]);
   assert.equal(graph.links.length, 1);
+});
+
+test("delivery and capacity distinguish bytes, bits and shortfall", () => {
+  assert.equal(deliveryLabel({received_bps: 105472, required_bps: 192000, shortfall_kib_s: 85}),
+    "Receiving 103 / 188 KiB/s · 85 KiB/s below required rate");
+  assert.equal(deliveryLabel(null), "");
+  assert.equal(capacityLabel(null), "Unknown");
+  assert.equal(capacityLabel({capacity_bps: 2500000, used_bps: 1250000, configured: true}), "Configured 20 Mbps · 50% used");
 });
 
 test("decimal bit rates match common VPS units", () => {

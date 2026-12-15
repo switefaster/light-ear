@@ -9,6 +9,13 @@ run.
 
 | Report item | Current evidence |
 | --- | --- |
+| Room audio repeatedly starts on a high-latency listener | `high_latency_pcm_increases_concurrency_and_keeps_decoder` delays a real TCP stream. `repeated_clock_updates_preserve_incomplete_decoder_and_operation` advances the clock and checks playback joins at the current position. |
+| Neither path can carry a full PCM stream | `two_one_mbps_circuits_sustain_full_quality_together` requires simultaneous verified delivery of at least 192,000 bytes/s across two shaped circuits, readiness and a successful seek. |
+| Listener cannot sustain full-quality room audio | `slow_listener_uses_signed_opus_without_restarting_the_room` constrains the supplier to 104 KiB/s for one listener. `signed_opus_segments_align_on_seek_and_never_feed_pcm_donations` checks both providers, sample alignment, signature binding and separation from PCM. |
+| Missing opening piece and limited same-room uploads | `off_tree_members_recover_missing_piece_and_share_the_device_limit` disables both ordinary media routes while keeping room discovery and control running. Two listeners recover the opening piece and share the configured upload budget. |
+| Foreign bridge sometimes downloads a fifth piece for four requested pieces | `foreign_bridge_keeps_verified_pieces_across_queue_to_playback_handoff` checks the cache during the gap between queue removal and playback commit, then verifies idle cleanup. `four_listeners_fetch_one_copy_over_a_foreign_bridge` requires exactly 262,144 bytes in each direction. |
+| Transport and verified delivery disagree | `stream_rates_separate_tunnels_and_sockets_and_decay_on_idle` checks accounting across direct and tunneled traffic. `two_paths_contribute_once_and_idle_does_not_show_deficit` excludes duplicate pieces and clears the deficit on idle. |
+| Relay capacity is unclear | `reservation_and_report_are_free_and_circuit_payload_counts_once` exercises a real relay. The bandwidth and balancing tests check configured and observed estimates, expiration and ranking. |
 | iBus/fcitx IME submits partial Chinese text | Desktop composer uses a single-line textarea, tracks composition, and blocks Enter while composing in `desktop/src/main.jsx`. |
 | Same-session playback refresh closes vote modal | `MusicState` keeps playback votes during same-session updates; covered by `same_session_playback_update_keeps_playback_vote`. |
 | Vote counts include relay/rendezvous peers | Room peer set excludes rendezvous and includes local peer; covered by `room_peer_set_excludes_rendezvous_nodes_and_includes_local`. |
@@ -63,6 +70,7 @@ tests.
 
 These cannot be fully proven inside a single local compile/test run:
 
+- Seven-person room with asymmetric links, one legacy client, two suppliers and a slow listener, following [the adaptive listening scenario](manual-smoke-test.md#seven-person-adaptive-listening).
 - Three-person room with one relay-only peer, one direct-capable peer, and one
   slower peer.
 - Actual relay/rendezvous reachability across mixed NATs.

@@ -43,6 +43,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             build-essential \
+            cmake \
             curl \
             file \
             libayatana-appindicator3-dev \
@@ -53,6 +54,13 @@ jobs:
             libxdo-dev \
             patchelf \
             wget
+
+      - name: Verify bundled Opus tools and notices
+        shell: bash
+        run: |
+          cmake --version
+          test -s docs/licenses/OPUS-NOTICE.txt
+          grep -q 'licenses/OPUS-NOTICE.txt' src-tauri/tauri.conf.json
 
       - name: Install frontend dependencies
         run: npm ci

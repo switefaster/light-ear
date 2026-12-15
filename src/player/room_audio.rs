@@ -134,7 +134,8 @@ impl AudioPlayer {
 
     pub(crate) fn buffered_source(&self, d: &Descriptor) -> Option<BufferedSource> {
         let s = self.streaming.as_ref()?;
-        (audio::format_for(&s.track) == Some(d.info.format.as_str())
+        let format = audio::format_for(&s.track)?;
+        ((format == d.info.format || audio::opus_format(format) == Some(d.info.format.as_str()))
             && d.info.buffered_track.as_deref() == Some(s.track_id.as_str())
             && s.duration_ms == d.info.duration_ms)
             .then(|| BufferedSource(s.pcm.clone()))
@@ -142,16 +143,28 @@ impl AudioPlayer {
 }
 
 impl BufferedSource {
+    pub(crate) fn window(&self) -> Option<[u64; 2]> {
+        let s = self.0.inner.0.lock().ok()?;
+        if s.canceled || s.error.is_some() || s.lossy {
+            return None;
+        }
+        Some([
+            s.base_position_ms,
+            s.base_position_ms
+                + s.samples.len() as u64 * 1000
+                    / (s.channels?.get() as u64 * s.sample_rate?.get() as u64),
+        ])
+    }
     // Runs on the media worker. Copy a short window under the PCM lock, then convert
     // and sign outside it. A miss must never seek the donor or start a CDN request.
     pub(crate) fn read(&self, d: &Descriptor, at: u64, key: &identity::Keypair) -> Option<Piece> {
-        let frames = audio::slice_ms(at, d.info.duration_ms) * audio::FRAMES_PER_MS;
+        let frames = audio::span(d, at) * audio::FRAMES_PER_MS;
         if frames == 0 {
             return None;
         }
         let (samples, channels, rate, phase) = {
             let state = self.0.inner.0.lock().ok()?;
-            if state.canceled || state.error.is_some() {
+            if state.canceled || state.error.is_some() || state.lossy {
                 return None;
             }
             let rate = u64::from(state.sample_rate?.get());
@@ -200,6 +213,9 @@ impl BufferedSource {
                 bytes.extend_from_slice(&sample.to_le_bytes());
             }
         }
+        if audio::is_opus(&d.info.format) {
+            bytes = audio::encode_opus(&bytes, audio::span(d, at))?;
+        }
         audio::sign(d, at, bytes, key)
     }
 }
@@ -216,26 +232,72 @@ pub(super) fn receive(
         NonZeroU16::new(2).unwrap(),
         NonZeroU32::new(audio::RATE).unwrap(),
     )?;
-    let starts = std::iter::successors(Some(progress.target), |&at| {
-        (at < duration).then(|| at + audio::slice_ms(at, duration))
-    })
-    .take_while(|&at| at < duration);
-    // Keep a few pieces outstanding, but append in timestamp order even when
-    // different crossings answer out of order.
-    tokio::runtime::Handle::current().block_on(async {
-        let mut pieces = futures::stream::iter(starts.map(|at| client.fetch(d, at, false)))
-            .buffered(LOCAL_PIECES_IN_FLIGHT);
+    // Fetch concurrently and bound both requests and out-of-order completions.
+    // A representation change drops outstanding demand, never the decoded prefix.
+    let receive_window = async {
+        let mut descriptor = d.clone();
+        let mut requests = FuturesUnordered::new();
+        let mut arrived = std::collections::BTreeMap::new();
+        let mut next = progress.target;
+        let mut cursor = next;
         let mut first = true;
+        let mut deadline = tokio::time::Instant::now() + Duration::from_secs(90);
         while !token.is_canceled() {
-            let next = tokio::select! {
-                biased;
-                _ = token.wake.notified() => return Ok(()),
-                next = pieces.next() => next,
-            };
-            let Some(piece) = next else {
+            if next >= duration {
                 return progress.finish();
+            }
+            let policy = client.policy.lock().unwrap().clone();
+            let matched = policy.root == descriptor.info.root;
+            if matched
+                && let Some(opus) = policy.opus
+                && !audio::is_opus(&descriptor.info.format)
+            {
+                descriptor = opus;
+                requests.clear();
+                arrived.clear();
+                cursor = next;
+                {
+                    let mut state = progress.bytes.inner.0.lock().unwrap();
+                    if token.is_canceled() || state.canceled {
+                        return Ok(());
+                    }
+                    state.input = Input::Peers(Arc::new((descriptor.clone(), client.clone())));
+                }
+                send_download_event(
+                    progress.events,
+                    progress.operation,
+                    progress.session,
+                    &progress.track.track_id,
+                    Event::info(
+                        "media.opus",
+                        "Switched this listener to lower-bitrate Opus audio.",
+                    )
+                    .field("position_ms", next),
+                );
+            }
+            let limit = if matched {
+                policy.concurrency.clamp(4, 16)
+            } else {
+                4
             };
-            let piece = piece?;
+            while requests.len() + arrived.len() < limit && cursor < duration {
+                let at = cursor;
+                let source = descriptor.clone();
+                requests.push(async move { (at, client.fetch(&source, at, false).await) });
+                cursor += audio::span(&descriptor, cursor);
+            }
+            if !arrived.contains_key(&next) {
+                tokio::select! {
+                    biased;
+                    _ = token.wake.notified() => return Ok(()),
+                    _ = tokio::time::sleep_until(deadline) => bail!("Waiting for an audio source timed out"),
+                    Some((at, piece)) = requests.next() => { arrived.insert(at, piece); },
+                    _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                }
+                continue;
+            }
+            let piece = arrived.remove(&next).unwrap()?;
+            let ms = audio::span(&descriptor, next);
             if first {
                 first = false;
                 send_download_event(
@@ -258,17 +320,29 @@ pub(super) fn receive(
                     },
                 );
             }
-            let samples: Vec<_> = piece
-                .bytes
-                .chunks_exact(2)
-                .map(|s| f32::from(i16::from_le_bytes([s[0], s[1]])) / 32768.0)
-                .collect();
+            let samples = if audio::is_opus(&descriptor.info.format) {
+                progress.pcm.inner.0.lock().unwrap().lossy = true;
+                audio::decode_opus(&piece.bytes, ms)
+                    .ok_or_else(|| anyhow!("invalid Opus segment"))?
+            } else {
+                piece
+                    .bytes
+                    .chunks_exact(2)
+                    .map(|s| f32::from(i16::from_le_bytes([s[0], s[1]])) / 32768.0)
+                    .collect()
+            };
+            next += ms;
+            if token.is_canceled() {
+                return Ok(());
+            }
             progress.pcm.push_samples(&samples);
             progress.update();
             throttle_streaming_decode(progress.pcm, position, duration, token);
+            deadline = tokio::time::Instant::now() + Duration::from_secs(90);
         }
         Ok(())
-    })
+    };
+    tokio::runtime::Handle::current().block_on(receive_window)
 }
 
 #[cfg(test)]
@@ -292,6 +366,110 @@ mod tests {
         }
     }
 
+    #[test]
+    fn signed_opus_segments_align_on_seek_and_never_feed_pcm_donations() {
+        let key = identity::Keypair::generate_ed25519();
+        for song in [track(), crate::netease::test_track(180_123)] {
+            let original = audio::request("music", &song, &key).unwrap();
+            let d = audio::compressed(&original, &key).unwrap();
+            assert!(d.valid("music"));
+            assert_ne!(d.info.root, original.info.root);
+            let pcm = SharedPcm::new();
+            pcm.set_base_position(178_123);
+            pcm.set_spec(
+                NonZeroU16::new(2).unwrap(),
+                NonZeroU32::new(48_000).unwrap(),
+            )
+            .unwrap();
+            let samples = (0..96000)
+                .flat_map(|n| {
+                    let v = (n as f32 * 0.0576).sin() * 0.5;
+                    [v, -v]
+                })
+                .collect::<Vec<_>>();
+            pcm.push_samples(&samples);
+            let donor = BufferedSource(pcm.clone());
+            for (at, ms) in [(178123, 877), (179000, 1000), (180000, 123), (180122, 1)] {
+                let mut p = donor.read(&d, at, &key).unwrap();
+                assert!(p.valid(&d, at));
+                assert!(!p.valid(&original, at));
+                let output = audio::decode_opus(&p.bytes, ms).unwrap();
+                assert_eq!(output.len(), ms as usize * 96);
+                if ms > 100 {
+                    let begin = (at - 178123) as usize * 96;
+                    let error = output
+                        .iter()
+                        .zip(&samples[begin..])
+                        .map(|(a, b)| (a - b).powi(2))
+                        .sum::<f32>()
+                        / output.len() as f32;
+                    assert!(error < 0.01, "delay error {error}");
+                }
+                p.bytes[2] ^= 1;
+                assert!(!p.valid(&d, at));
+            }
+            pcm.inner.0.lock().unwrap().lossy = true;
+            assert!(donor.read(&d, 179000, &key).is_none());
+            assert!(donor.read(&original, 179000, &key).is_none());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repeated_clock_updates_preserve_incomplete_decoder_and_operation() {
+        let song = track();
+        let d = audio::request("music", &song, &identity::Keypair::generate_ed25519()).unwrap();
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut player = AudioPlayer::test_mixer();
+        player.pieces = Some(Client {
+            tx,
+            wake: Default::default(),
+            policy: Default::default(),
+        });
+        player
+            .prepare_resolved_stream(
+                &reqwest::Client::new(),
+                Some("start".into()),
+                "test".into(),
+                song,
+                0,
+                Some(d),
+                async { Err(anyhow::Error::new(crate::bilibili::ResolutionCooldown)) },
+            )
+            .unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let pcm = player.streaming.as_ref().unwrap().pcm.clone();
+        let second = vec![0.; 96_000];
+        for i in 1..=15 {
+            pcm.push_samples(&second);
+            player.seek(i * 1000, true, 0).unwrap();
+        }
+        assert!(!player.is_playing());
+        for _ in 0..13 {
+            pcm.push_samples(&second);
+        }
+        player.seek(16_000, true, 0).unwrap();
+        assert!(player.is_playing());
+        assert_eq!(player.position_ms(0), 16_000);
+        assert!(!request.reply.is_closed());
+        assert_eq!(player.decoder_operation(), Some("start"));
+        player.stop();
+    }
+
+    #[test]
+    fn stranded_catchup_rebases_only_twice_with_one_deadline() {
+        let mut c = Catchup::default();
+        let start = Instant::now();
+        for second in [0, 5, 6, 11, 12, 17, 91] {
+            assert_eq!(
+                c.stranded(7000 + second * 1000, 0, start + Duration::from_secs(second)),
+                matches!(second, 5 | 11)
+            );
+        }
+        assert_eq!(c.deadline, Some(start + Duration::from_secs(90)));
+    }
     #[test]
     fn netease_slices_require_a_canonical_song_and_matching_room_format_and_duration() {
         let key = identity::Keypair::generate_ed25519();
@@ -405,6 +583,7 @@ mod tests {
         let (tx, mut needs) = mpsc::channel(8);
         let mut player = AudioPlayer::test_mixer();
         player.pieces = Some(Client {
+            policy: Default::default(),
             tx,
             wake: Default::default(),
         });
@@ -440,6 +619,7 @@ mod tests {
         let (tx, mut needs) = mpsc::channel(8);
         let mut player = AudioPlayer::test_mixer();
         player.pieces = Some(Client {
+            policy: Default::default(),
             tx,
             wake: Default::default(),
         });
@@ -503,6 +683,7 @@ mod tests {
         assert!(bytes.use_peers_before_decode((
             d,
             Client {
+                policy: Default::default(),
                 tx,
                 wake: Default::default()
             }

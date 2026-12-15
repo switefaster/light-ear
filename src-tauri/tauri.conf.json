@@ -30,6 +30,7 @@
     "targets": "all",
     "createUpdaterArtifacts": true,
     "resources": {
+      "../docs/licenses/OPUS-NOTICE.txt": "licenses/OPUS-NOTICE.txt",
       "../docs/licenses/FDK-AAC-NOTICE.txt": "licenses/FDK-AAC-NOTICE.txt"
     },
     "windows": {
