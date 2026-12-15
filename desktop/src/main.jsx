@@ -39,6 +39,20 @@ const listen = tauri?.event?.listen ?? previewListen;
 const previewListeners = new Map();
 
 const connectionProfileKey = "connectionProfile";
+const volumeKey = "volumePercent";
+
+function loadVolume() {
+  try {
+    const saved = localStorage.getItem(volumeKey);
+    const percent = Number(saved);
+    if (saved?.trim() && Number.isInteger(percent) && percent >= 0 && percent <= 100) {
+      return percent;
+    }
+  } catch {
+    // Playback still works when local storage is unavailable.
+  }
+  return 100;
+}
 
 function loadConnectionConfig() {
   const defaults = { name: "", peers: "", relays: "", noMdns: false };
@@ -97,7 +111,7 @@ function App() {
   const [checkAttempt, setCheckAttempt] = useState(0);
   const installInFlight = useRef(false);
   const [settingsSection, setSettingsSection] = useState(null);
-  const [volume, setVolume] = useState(100);
+  const [volume, setVolume] = useState(loadVolume);
   const [topologyOpen, setTopologyOpen] = useState(false);
   const isConnected = room.backendRunning && Boolean(room.localPeerId);
   const peerNames = useMemo(() => buildPeerNames(room.messages, room.localPeerId, config.name, room.peerNames),
@@ -248,6 +262,10 @@ function App() {
     invoke("set_media_upload_limit", { kib })
       .catch(error => { void invoke("report_interface_issue", {issue:"command_failed", command:"set_media_upload_limit"}); setRoom(current => appendStatus(current, formatError(error))); });
   }, [room.backendRunning]);
+
+  useEffect(() => {
+    if (room.backendRunning) void callCommand("set_volume", { percent: volume });
+  }, [room.backendRunning, volume]);
 
   async function callCommand(command, args = {}, options = {}) {
     const requiresBackend = options.requiresBackend ?? true;
@@ -567,10 +585,19 @@ function RoomConsole({ room, setRoom, callCommand, onOpenSettings, onOpenPeers, 
     }
   }
 
-  async function changeVolume(nextVolume) {
+  function changeVolume(nextVolume) {
     const percent = Math.min(100, Math.max(0, Number(nextVolume) || 0));
     setVolume(percent);
-    await callCommand("set_volume", { percent });
+    try {
+      localStorage.setItem(volumeKey, String(percent));
+    } catch {
+      setRoom((current) => {
+        const id = "volume-unsaved";
+        if (current.toasts.some((toast) => toast.id === id)) return current;
+        const toast = { id, text: "Could not save the volume for the next launch." };
+        return { ...current, toasts: [...current.toasts, toast].slice(-3) };
+      });
+    }
   }
 
   const peersDisconnected = room.peerDropAlert && room.peerCount === 0;

@@ -220,7 +220,9 @@ Run `cargo test --lib --locked three_relays_move_verified_pieces_off_a_congested
 - The combined play/pause button maps to pause while playing and resume while
   paused; it is disabled while idle.
 - Volume changes are local only and do not create votes or playback state
-  messages.
+  messages. Set the slider to 35%, restart the app and join a playing room.
+  Check the slider and the first audible playback. Repeat at 0% and verify
+  that playback stays muted from the start.
 - Peer overview opens from `N peers` and shows direct/relay diagnostics.
 - In Settings, search the status log and combine the severity and category filters. Toggle **Show diagnostics**. Scroll up and confirm incoming events preserve your place. Open the queue and adjust volume without adding entries.
 - Use **Open log folder** before exporting. Check that this launch already has JSONL records. Restart and verify the launch ID changes. **Export this launch** should include diagnostic records hidden by the current filter and only the selected launch.
