@@ -2475,7 +2475,9 @@ async fn handle_swarm_event(
                 .await;
             }
         }
-        SwarmEvent::NewExternalAddrOfPeer { peer_id, address } => {
+        // Discovery can re-emit addresses long after the last socket closed.
+        // Bootstrap dials use the original mDNS or rendezvous event.
+        SwarmEvent::NewExternalAddrOfPeer { peer_id, address } if swarm.is_connected(&peer_id) => {
             let effects = connections.learn_direct_addresses(peer_id, [address], Instant::now());
             apply_connection_effects(swarm, connections, ui, rendezvous_nodes, effects).await;
         }
@@ -2483,7 +2485,7 @@ async fn handle_swarm_event(
             peer_id,
             info,
             ..
-        })) => {
+        })) if swarm.is_connected(&peer_id) => {
             swarm.media_identified(peer_id, &info);
             let effects =
                 connections.learn_direct_addresses(peer_id, info.listen_addrs, Instant::now());

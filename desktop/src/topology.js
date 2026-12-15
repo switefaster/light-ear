@@ -3,24 +3,31 @@
 export function buildTopology(snapshot, peers, localId, activeRoom) {
   const nodes = new Map();
   const edges = new Map();
+  const localReports = new Map();
   const key = (a, b) => a < b ? a + "/" + b : b + "/" + a;
   for (const [id, room] of Object.entries(snapshot?.rooms_by_peer ?? {})) {
     nodes.set(id, { id, room, directory: true });
   }
   nodes.set(localId, { id: localId, room: activeRoom, directory: true });
   for (const link of snapshot?.links ?? []) {
-    edges.set(key(link.source, link.target), { ...link, circuit: !link.direct });
+    const pair = key(link.source, link.target);
+    // A signed report can lag a socket close. Keep its metrics only for live links.
+    if (link.source === localId || link.target === localId) {
+      localReports.set(pair, link);
+    } else {
+      edges.set(pair, { ...link, circuit: !link.direct });
+    }
   }
   for (const peer of peers) {
     const id = peer.peer_id;
-    nodes.set(id, { ...nodes.get(id), id, peer, infrastructure: peer.kind === "rendezvous" });
+    const infrastructure = peer.kind === "rendezvous";
     const direct = peer.direct_connections > 0;
     const circuit = peer.relayed_connections > 0;
-    const pair = key(localId, id);
+    if (!direct && !circuit && !infrastructure) continue;
+    nodes.set(id, { ...nodes.get(id), id, peer, infrastructure });
     if (direct || circuit) {
-      edges.set(pair, { ...edges.get(pair), source: localId, target: id, direct, circuit });
-    } else {
-      edges.delete(pair);
+      const pair = key(localId, id);
+      edges.set(pair, { ...localReports.get(pair), source: localId, target: id, direct, circuit });
     }
   }
   const links = [...edges.values()];

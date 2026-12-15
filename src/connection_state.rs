@@ -209,12 +209,10 @@ impl ConnectionState {
     }
 
     pub(crate) fn peer_views(&self, rendezvous_nodes: &HashSet<PeerId>) -> Vec<PeerConnectionView> {
-        let mut peer_ids = HashSet::new();
+        // Discovery and retry hints can outlive a socket. Only infrastructure
+        // stays in the local inspector without one. The directory owns remote peers.
+        let mut peer_ids = rendezvous_nodes.clone();
         peer_ids.extend(self.routes.keys().copied());
-        peer_ids.extend(self.direct_addresses.keys().copied());
-        peer_ids.extend(self.backoffs.keys().copied());
-        peer_ids.extend(self.chat_subscribers.iter().copied());
-        peer_ids.extend(rendezvous_nodes.iter().copied());
         peer_ids.remove(&self.local_peer_id);
 
         let mut views = peer_ids
@@ -405,7 +403,9 @@ impl ConnectionState {
         was_relayed: bool,
         remaining_established: u32,
     ) -> Vec<ConnectionEffect> {
-        if let Some(routes) = self.routes.get_mut(&peer_id) {
+        if remaining_established == 0 {
+            self.routes.remove(&peer_id);
+        } else if let Some(routes) = self.routes.get_mut(&peer_id) {
             routes.remove(connection_id, was_relayed);
             if routes.is_empty() {
                 self.routes.remove(&peer_id);
@@ -482,6 +482,9 @@ impl ConnectionState {
         peer_id: PeerId,
         now: Instant,
     ) -> Vec<ConnectionEffect> {
+        if !self.routes.contains_key(&peer_id) {
+            return Vec::new();
+        }
         self.chat_subscribers.insert(peer_id);
         self.warmups.remove(&peer_id);
         self.warmup_completed.remove(&peer_id);
@@ -1074,6 +1077,48 @@ mod tests {
 
         state.connection_closed(peer, cid(1), true, 0);
 
+        assert!(state.peer_views(&HashSet::new()).is_empty());
+    }
+
+    #[test]
+    fn late_discovery_after_disconnect_cannot_restore_a_peer_view() {
+        let mut state = ConnectionState::new(peer_id());
+        let peer = peer_id();
+        let relay = peer_id();
+        let infrastructure = HashSet::from([relay]);
+        let now = Instant::now();
+
+        state.connection_established(peer, cid(1), false, false, now);
+        state.connection_closed(peer, cid(1), false, 0);
+        // Discovery can outlive a socket. The next unrelated event republishes all views.
+        state.learn_direct_addresses(peer, [addr(peer, 4001)], now);
+        state.outgoing_connection_error(peer, "dial failed".into(), now);
+        let views = state.peer_views(&infrastructure);
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].peer_id, relay.to_string());
+        assert_eq!(views[0].route, "known");
+
+        state.chat_subscribed(peer, now);
+        assert!(!state.is_chat_subscribed(peer));
+        state.connection_established(peer, cid(2), true, false, now);
+        let views = state.peer_views(&infrastructure);
+        let connected = views
+            .iter()
+            .find(|v| v.peer_id == peer.to_string())
+            .unwrap();
+        assert_eq!(connected.route, "relay");
+        assert!(!connected.chat_subscribed);
+    }
+
+    #[test]
+    fn final_swarm_close_clears_stale_route_ids() {
+        let mut state = ConnectionState::new(peer_id());
+        let peer = peer_id();
+        let now = Instant::now();
+        state.connection_established(peer, cid(1), true, false, now);
+        state.connection_established(peer, cid(2), false, false, now);
+        state.connection_closed(peer, cid(2), false, 0);
+        assert!(!state.routes().contains_key(&peer));
         assert!(state.peer_views(&HashSet::new()).is_empty());
     }
 

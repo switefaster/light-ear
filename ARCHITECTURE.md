@@ -150,9 +150,9 @@ Important current timings:
 - Direct promotion retry tiers: 30 seconds, then 2 minutes, then 10 minutes, then suspended after the configured max failures.
 - Relay handoff grace after direct connection readiness: 10 seconds.
 
-Rendezvous discovery results for currently disconnected peers are used for the immediate disconnected dial only. They are not cached into the local peer overview. Successful connections and identify events repopulate local connection state. When the last connection to a peer closes, cached direct addresses and backoff state are cleared so the peer overview does not fill with stale `known` peers.
+Rendezvous discovery results for disconnected peers are used for the immediate dial only. When libp2p reports the last connection closed, the client clears all routes, cached direct addresses, subscriptions and backoff state for that peer. Late discovery hints cannot create a topology node. Only live sockets create local edges, even if a previous directory snapshot still reports a link. A peer without a local socket remains visible through its signed directory record until that record expires. Relay infrastructure stays visible while offline.
 
-On graceful shutdown, clients attempt to unregister from connected rendezvous nodes before the backend exits. Crashed clients may still remain visible until the rendezvous TTL expires.
+On graceful shutdown, clients attempt to unregister from connected rendezvous nodes before the backend exits. Crashed clients may remain registered on the rendezvous server until its separate registration TTL expires.
 
 ## Direct Promotion Policy
 

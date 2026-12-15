@@ -25,6 +25,31 @@ test("local rates do not create edges or change the layout", () => {
   assert.equal(graph.links.length, 1);
 });
 
+test("a closed socket cannot keep a peer visible past directory expiry", () => {
+  const neighbor = {peer_id: "neighbor", kind: "room", direct_connections: 1};
+  const stale = {peer_id: "gone", kind: "room", direct_connections: 0, relayed_connections: 0,
+    direct_address_count: 1, chat_subscribed: true};
+  const snapshot = {
+    rooms_by_peer: {neighbor: "room", gone: "room"},
+    links: [{source: "gone", target: "me", direct: true, lanes: 3},
+      {source: "neighbor", target: "gone", direct: true}],
+  };
+  // The socket list can change before the directory refreshes its link reports.
+  for (const peers of [[neighbor], [neighbor, stale]]) {
+    const graph = buildTopology(snapshot, peers, "me", "room");
+    assert.deepEqual(graph.adjacency.get("me"), ["neighbor"]);
+    assert.equal(graph.nodes.get("gone").reachable, true);
+    assert.equal(graph.nodes.get("gone").peer, undefined);
+    const expired = buildTopology({rooms_by_peer: {neighbor: "room"}, links: []}, peers, "me", "room");
+    assert.equal(expired.nodes.has("gone"), false);
+  }
+  const reconnected = buildTopology(snapshot, [neighbor, {...stale, relayed_connections: 1}], "me", "room");
+  const link = reconnected.links.find(l => l.source === "me" && l.target === "gone");
+  assert.equal(link.direct, false);
+  assert.equal(link.circuit, true);
+  assert.equal(link.lanes, 3);
+});
+
 test("delivery and capacity distinguish bytes, bits and shortfall", () => {
   assert.equal(deliveryLabel({received_bps: 105472, required_bps: 192000, shortfall_kib_s: 85}),
     "Receiving 103 / 188 KiB/s · 85 KiB/s below required rate");

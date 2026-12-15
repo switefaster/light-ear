@@ -280,7 +280,9 @@ Keep their real libp2p transports and run the full suite with both decoder confi
 - The client's topology dialog combines reciprocal directory reports with local
   socket diagnostics. Keep the snapshot UI-facing. Route type, direct/relay
   link counts, known direct address count, chat subscription readiness, and
-  direct promotion counters belong to the local peer inspector.
+  direct promotion counters belong to the local peer inspector. Only live sockets
+  create local edges. Without a socket, ordinary peers disappear when signed
+  presence expires. Keep offline relays visible and discovery hints out of the graph.
 - Targeted history/queue sync requests still use existing `target` fields, but
   they are broadcast over gossipsub and ignored by non-target peers. Do not set
   request cooldowns when publish fails because no peers are subscribed.
