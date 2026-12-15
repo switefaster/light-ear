@@ -464,10 +464,8 @@ async fn export_status_logs(app: AppHandle) -> Result<Option<String>, String> {
 
 fn record(app: &AppHandle, event: Event) {
     // Feedback follows the live action, even when the journal coalesces repeated failures.
-    if !event.diagnostic
-        && (event.level != light_ear::diagnostics::Level::Info || event.code == "queue.added")
-    {
-        let _ = app.emit("backend-event", FrontendEvent::Log(event.clone()));
+    if let Some(feedback) = event.live_feedback() {
+        let _ = app.emit("backend-event", FrontendEvent::Log(feedback));
     }
     app.state::<DesktopLog>().record(event);
 }

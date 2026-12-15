@@ -367,7 +367,7 @@ impl DesktopLog {
         if self
             .tx
             .try_send(Command::Event {
-                event,
+                event: event.into_log(),
                 at: Utc::now(),
                 observed: Instant::now(),
             })

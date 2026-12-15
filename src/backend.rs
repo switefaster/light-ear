@@ -4,7 +4,7 @@ use observed_gossip::Observed;
 #[path = "overlay.rs"]
 mod overlay;
 use crate::core::format_duration_ms as display_position;
-use crate::diagnostics::{Event, safe_label};
+use crate::diagnostics::{Event, Level, safe_label};
 use crate::directory;
 use overlay::Network;
 use std::{
@@ -5608,10 +5608,9 @@ async fn handle_audio_player_events(
                 let _ = ui.send(UiEvent::PlaybackCache(Some(view))).await;
                 send_status(
                     ui,
-                    Event::error(
-                        "playback.stream_failed",
-                        format!("Could not read audio for “{}”.", safe_label(&title)),
-                    )
+                    Event::track_message("playback.stream_failed", Level::Error, &title, |title| {
+                        format!("Could not read audio for “{title}”.")
+                    })
                     .reference("session", &session_id)
                     .cause(&error),
                 )
@@ -6087,30 +6086,30 @@ async fn handle_local_leader_audio_failure(
 }
 
 fn leader_failure_event(state: &PlaybackState, reason: &str) -> Event {
-    Event::error(
+    Event::track_message(
         "playback.leader_failed",
-        format!(
-            "Playback failed for “{}”. The queue is advancing.",
-            safe_label(playback_state_title(state))
-        ),
+        Level::Error,
+        playback_state_title(state),
+        |title| format!("Playback failed for “{title}”. The queue is advancing."),
     )
     .reference("session", &state.session_id)
     .cause(reason)
 }
 
 fn preparation_failure_event(code: &'static str, state: &PlaybackState, reason: &str) -> Event {
-    let title = safe_label(playback_state_title(state));
-    let message = if reason.starts_with("buffer quorum impossible") {
-        format!("Skipped “{title}” because too few listeners could buffer it.")
+    let explanation = if reason.starts_with("buffer quorum impossible") {
+        "too few listeners could buffer it"
     } else if reason.starts_with("buffer timed out") {
-        format!("Skipped “{title}” because buffering timed out.")
+        "buffering timed out"
     } else {
-        format!("Skipped “{title}” because audio preparation failed.")
+        "audio preparation failed"
     };
     let cause = reason.split_once(" | ").map_or(reason, |(_, label)| label);
-    Event::error(code, message)
-        .reference("session", &state.session_id)
-        .cause(cause)
+    Event::track_message(code, Level::Error, playback_state_title(state), |title| {
+        format!("Skipped “{title}” because {explanation}.")
+    })
+    .reference("session", &state.session_id)
+    .cause(cause)
 }
 
 async fn handle_buffer_prepare_failure(
@@ -6691,12 +6690,11 @@ async fn mark_local_audio_session_failed(
 
     send_status(
         ui,
-        Event::error(
+        Event::track_message(
             "playback.listener_failed",
-            format!(
-                "Local playback stopped for “{}”. The room session continues.",
-                safe_label(playback_state_title(state))
-            ),
+            Level::Error,
+            playback_state_title(state),
+            |title| format!("Local playback stopped for “{title}”. The room session continues."),
         )
         .reference("session", &state.session_id)
         .cause(&reason),
@@ -8472,6 +8470,29 @@ mod tests {
             position_ms,
             anchor_time_micros,
             rate: 1.0,
+        }
+    }
+
+    #[test]
+    fn live_playback_failures_keep_song_punctuation_and_filter_raw_errors() {
+        let mut state = playback_state(peer_id(), true, 0, 0, 60_000);
+        let title = "A & B: Live / 2026";
+        state.track.as_mut().unwrap().title = title.into();
+        let reason = "HTTP 403 https://cdn.example/private";
+        for event in [
+            preparation_failure_event("playback.remote_cancel", &state, reason),
+            leader_failure_event(&state, reason),
+        ] {
+            let feedback = event.live_feedback().unwrap();
+            assert!(feedback.message.contains(title));
+            assert_eq!(feedback.details["cause"], "Access refused by media service");
+            assert!(
+                !serde_json::to_string(&feedback)
+                    .unwrap()
+                    .contains("cdn.example")
+            );
+            assert!(event.message.contains("[private label]"));
+            assert!(!serde_json::to_string(&event).unwrap().contains(title));
         }
     }
 

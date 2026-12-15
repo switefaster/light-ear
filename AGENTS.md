@@ -314,6 +314,9 @@ Keep their real libp2p transports and run the full suite with both decoder confi
   records. Queue requester and playback leader labels should use those aliases
   when available, but peer id remains the unique identity.
 - Live desktop feedback uses controlled Rust events before journal coalescing. Keep playback failure dividers local to the current room, outside shared chat records and synchronization.
+- Use `Event::track_message` for live notices with song titles. Keep original
+  display titles confined to live feedback and apply `safe_label` to journal
+  messages and details. Never pass the live feedback copy to `DesktopLog`.
 - Desktop events originate in Rust as `diagnostics::Event`. Log controlled messages,
   safe room and track labels, numeric diagnostics and short correlation references.
   Keep raw errors, paths, addresses, credentials, chat and room protocol payloads out

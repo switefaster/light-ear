@@ -125,6 +125,56 @@ fn restart_repairs_a_partial_line_and_reports_the_loss() {
 }
 
 #[test]
+fn queue_popup_keeps_the_title_while_the_journal_only_receives_safe_labels() {
+    let title = "歌手 A & B / 100%: Encore? #2";
+    let event = Event::queued(title, "queue-item", 3);
+    let feedback = event.live_feedback().unwrap();
+    let popup = serde_json::to_value(crate::core::FrontendEvent::Log(feedback)).unwrap();
+    assert_eq!(popup["type"], "log");
+    assert_eq!(
+        popup["payload"]["message"],
+        format!("Added “{title}” at queue position 3.")
+    );
+    assert_eq!(popup["payload"]["details"]["track"], "[private label]");
+    assert!(!format!("{event:?}").contains(title));
+    assert!(!serde_json::to_string(&event).unwrap().contains(title));
+    assert!(
+        Event::info("playback.waiting", "Waiting")
+            .live_feedback()
+            .is_none()
+    );
+    assert!(
+        Event::detail("network.link_closed", "Closed")
+            .live_feedback()
+            .is_none()
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let log = DesktopLog::start(temp.path().join("logs"), |_| {}).unwrap();
+    log.record(event);
+    let snapshot = log.snapshot().unwrap();
+    let queued = &snapshot
+        .iter()
+        .find(|r| r.event.code == "queue.added")
+        .unwrap()
+        .event;
+    assert_eq!(
+        queued.message,
+        "Added “[private label]” at queue position 3."
+    );
+    assert_eq!(queued.live_feedback().unwrap().message, queued.message);
+    let path = temp.path().join("report.jsonl");
+    log.export(path.clone()).unwrap();
+    log.close();
+    let archive = Archive::new(temp.path().join("logs"));
+    for file in [&archive.segments().unwrap()[0].2, &path] {
+        let text = fs::read_to_string(file).unwrap();
+        assert!(text.contains(&queued.message));
+        assert!(!text.contains(title));
+    }
+}
+
+#[test]
 fn disk_and_export_have_the_same_private_structured_records() {
     let temp = tempfile::tempdir().unwrap();
     let log = DesktopLog::start(temp.path().join("logs"), |_| {}).unwrap();

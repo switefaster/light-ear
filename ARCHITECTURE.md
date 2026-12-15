@@ -390,6 +390,11 @@ Settings. A cross-process file lock protects daily UTC JSONL segments up to 5 Mi
 Retention is 14 days and 50 MiB per device. Export reads the current launch from
 the native journal, including diagnostics, and uses the native save dialog.
 
+Queue confirmations and playback failure notices use the track's display title.
+Tauri emits this text only in live feedback. The diagnostic event keeps a
+filtered message and details. Its display override is skipped by serialization
+and discarded before the event enters the journal queue.
+
 Clipboard-based queue auto-fill uses a Rust-side Tauri clipboard-manager command
 first, with WebView `navigator.clipboard` only as a fallback. The Rust command
 runs clipboard reads off the main thread so Linux clipboard providers cannot

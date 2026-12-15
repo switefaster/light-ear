@@ -12,12 +12,24 @@ pub enum Level {
     Error,
 }
 
+// A display title can contain text intentionally excluded from diagnostics.
+#[derive(Clone, PartialEq, Eq)]
+struct LiveMessage(String);
+
+impl std::fmt::Debug for LiveMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[display only]")
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Event {
     pub code: String,
     pub category: String,
     pub level: Level,
     pub message: String,
+    #[serde(skip)]
+    live_message: Option<LiveMessage>,
     pub diagnostic: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub details: BTreeMap<String, Value>,
@@ -34,6 +46,7 @@ impl Event {
             category: code.split('.').next().unwrap_or("system").into(),
             level,
             message: message.into(),
+            live_message: None,
             diagnostic,
             details: BTreeMap::new(),
             resolves: None,
@@ -64,14 +77,38 @@ impl Event {
         self.details.insert(key.into(), safe_label(value).into());
         self
     }
+    pub(crate) fn track_message(
+        code: &'static str,
+        level: Level,
+        title: &str,
+        render: impl Fn(&str) -> String,
+    ) -> Self {
+        let label = safe_label(title);
+        let mut event = Self::new(code, render(&label), level, false);
+        if label != title {
+            event.live_message = Some(LiveMessage(render(title)));
+        }
+        event
+    }
+    /// Only the live desktop notification may use the original display title.
+    pub fn live_feedback(&self) -> Option<Self> {
+        if self.diagnostic || (self.level == Level::Info && self.code != "queue.added") {
+            return None;
+        }
+        let mut feedback = self.clone();
+        if let Some(LiveMessage(message)) = feedback.live_message.take() {
+            feedback.message = message;
+        }
+        Some(feedback)
+    }
+    pub(crate) fn into_log(mut self) -> Self {
+        self.live_message = None;
+        self
+    }
     pub fn queued(title: &str, item_id: &str, position: usize) -> Self {
-        Self::info(
-            "queue.added",
-            format!(
-                "Added “{}” at queue position {position}.",
-                safe_label(title)
-            ),
-        )
+        Self::track_message("queue.added", Level::Info, title, |title| {
+            format!("Added “{title}” at queue position {position}.")
+        })
         .label("track", title)
         .field("position", position)
         .reference("item", item_id)
