@@ -111,19 +111,17 @@ npm.cmd run build
 Music commands:
 
 ```text
-Append Bilibili BV + part       Add audio to the queue
-Append NetEase song ID or link  Add a public NetEase Music song to the queue
+Add a link or ID                Append a Bilibili or NetEase Music track
 Move queue item                 Opens a move vote
 Remove queue item               Direct for own item, otherwise opens a vote
 Play/Pause/Skip/Seek            Uses the current room voting rules
 Vote Yes/No                     Respond to the active vote
 ```
 
-`PART` is 1-based and defaults to `1`.
+In **Queue**, paste a link or ID into the shared field and choose **Add**. New tracks go to the end of the queue. Reordering requires a vote.
 
-The desktop queue form only appends. Reordering is handled by move votes.
-
-In **Queue**, select **NetEase Music**, paste a song ID such as `420664` or a NetEase song link, and choose **Add**. The queue shows the title and artists. Each listener first tries to stream the public MP3 from NetEase. Playback availability depends on the listener’s region and the song’s licensing.
+- **Bilibili** accepts video links, BV IDs and short links from `bili2233.cn` or `b23.tv`. An explicit part such as `?p=2` selects that part directly. Otherwise, a multipart video opens a searchable list of parts.
+- **NetEase Music** accepts song links and numeric IDs such as `420664`. The queue shows the title and artists. Each listener first tries to stream the public MP3 from NetEase. Availability depends on the listener’s region and the song’s licensing.
 
 ## Names
 
