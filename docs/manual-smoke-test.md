@@ -216,6 +216,9 @@ Run `cargo test --lib --locked three_relays_move_verified_pieces_off_a_congested
 - Chinese IME composition does not submit partial text when pressing Enter.
 - Linux WebKit/iBus/fcitx input can enter Chinese text in the composer.
 - Queue drawer has no insert-position field.
+- On macOS, right-click and Control-click the **Queue** label, icon and count.
+  Each should leave the drawer closed with no context menu. Verify a normal
+  click and keyboard activation still open it.
 - Pointer drag or keyboard move controls open a move vote.
 - The combined play/pause button maps to pause while playing and resume while
   paused; it is disabled while idle.

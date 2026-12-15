@@ -813,7 +813,17 @@ function RoomNavBar({
 
       <div className="nav-actions">
         <IconButton label="Settings" onClick={onOpenSettings}><Settings size={18} /></IconButton>
-        <button className="btn ghost queue-nav-button" type="button" onClick={onQueue}>
+        <button
+          className="btn ghost queue-nav-button"
+          type="button"
+          onContextMenuCapture={(event) => event.preventDefault()}
+          onMouseDown={(event) => {
+            if (event.button === 2 || event.ctrlKey) event.preventDefault();
+          }}
+          onClick={(event) => {
+            if (!event.ctrlKey || event.detail === 0) onQueue();
+          }}
+        >
           <ListMusic size={17} aria-hidden="true" />
           Queue
           <span className="button-count">{queueCount}</span>

@@ -333,6 +333,8 @@ h2 {
   min-width: 0;
   min-height: 38px;
   padding-inline: 11px;
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 .console-rail,
