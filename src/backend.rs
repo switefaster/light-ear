@@ -3,10 +3,13 @@ mod observed_gossip;
 use observed_gossip::Observed;
 #[path = "overlay.rs"]
 mod overlay;
+#[path = "queue_lookup.rs"]
+mod queue_lookup;
 use crate::core::format_duration_ms as display_position;
 use crate::diagnostics::{Event, Level, safe_label};
 use crate::directory;
 use overlay::Network;
+use queue_lookup::{OnlineLookup, PendingTrack};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
@@ -148,26 +151,29 @@ enum FinishedPlaybackRole {
 
 #[derive(Clone)]
 struct LocalMediaResolver {
-    netease_http: reqwest::Client,
+    // NetEase media and Bilibili share links both inspect each Location locally.
+    no_redirect_http: reqwest::Client,
     #[cfg(test)]
     test_media_url: Option<String>,
     pieces: Option<crate::local_audio::Client>,
     room_identity: Option<(String, libp2p::identity::Keypair)>,
     has_room_peers: bool,
     last_block: std::sync::Arc<tokio::sync::Mutex<Option<Instant>>>,
+    queue_video: queue_lookup::VideoCache,
     bilibili_tracks: std::sync::Arc<std::sync::Mutex<HashMap<String, (Instant, PlaybackTrack)>>>,
 }
 
 impl LocalMediaResolver {
     fn new() -> Result<Self> {
         Ok(Self {
-            netease_http: netease::client()?,
+            no_redirect_http: netease::client()?,
             #[cfg(test)]
             test_media_url: None,
             pieces: None,
             room_identity: None,
             has_room_peers: false,
             last_block: Default::default(),
+            queue_video: Default::default(),
             bilibili_tracks: Default::default(),
         })
     }
@@ -232,7 +238,7 @@ impl LocalMediaResolver {
                 playable.audio_url = url.clone();
                 return Ok(playable);
             }
-            return netease::playable_track(&self.netease_http, track).await;
+            return netease::playable_track(&self.no_redirect_http, track).await;
         }
         let Some(key) = local_media_key(track) else {
             return Ok(track.clone());
@@ -273,6 +279,12 @@ impl LocalMediaResolver {
             return Err(bilibili::ResolutionCooldown.into());
         }
         let lookup = async {
+            if expected_id.is_none()
+                && let Some(video) = self.queue_video.get(bvid)
+            {
+                return bilibili::resolve_video_part(client, bvid, part.saturating_sub(1), &video)
+                    .await;
+            }
             #[cfg(test)]
             if let Some(url) = &self.test_media_url {
                 return bilibili::resolve_track_from_view(
@@ -443,13 +455,8 @@ async fn run_network_with_output(
     let mut music = MusicState::new();
     let http_client = bilibili::client()?;
     let mut local_media = LocalMediaResolver::new()?;
-    type PendingImport = (
-        Option<String>,
-        Result<(PlaybackTrack, Option<crate::local_audio::Source>)>,
-    );
-    let mut pending_tracks = futures::stream::FuturesOrdered::<
-        futures::future::BoxFuture<'static, PendingImport>,
-    >::new();
+    let mut pending_tracks =
+        futures::stream::FuturesOrdered::<futures::future::BoxFuture<'static, PendingTrack>>::new();
     let mut failed_audio_sessions = HashSet::new();
     let mut buffer_coordinator = BufferCoordinator::new();
     let mut playback_health = PlaybackHealth::new();
@@ -763,7 +770,21 @@ async fn run_network_with_output(
                     }
                 }
             },
-            Some((import_id, resolved)) = pending_tracks.next(), if !pending_tracks.is_empty() => {
+            Some(pending) = pending_tracks.next(), if !pending_tracks.is_empty() => {
+                let (import_id, resolved, reply) = match pending {
+                    PendingTrack::Import(id, track) => (id, track, None),
+                    PendingTrack::Online(reply, result) => {
+                        if reply.is_closed() { continue; }
+                        match result {
+                            Ok(OnlineLookup::Parts(parts)) => {
+                                let _ = reply.send(Ok(parts));
+                                continue;
+                            }
+                            Ok(OnlineLookup::Track(track)) => (None, Ok((track, None)), Some(reply)),
+                            Err(error) => (None, Err(error), Some(reply)),
+                        }
+                    }
+                };
                 if let Some(id) = import_id {
                     let flag = imports.remove(&id);
                     let _ = ui
@@ -814,6 +835,9 @@ async fn run_network_with_output(
                         )?;
                         send_queue_view(&ui, local_peer_id, &music).await;
                         send_status(&ui, added).await;
+                        if let Some(reply) = reply {
+                            let _ = reply.send(Ok(crate::core::QueueReply::Queued));
+                        }
                         start_next_if_idle(
                             &mut music,
                             &mut audio_player,
@@ -830,6 +854,12 @@ async fn run_network_with_output(
                         .await?;
                     }
                     Err(err) => {
+                        if let Some(reply) = reply {
+                            let _ = reply.send(Err(queue_lookup::user_error(&err)));
+                            send_status(&ui, Event::detail("queue.add_failed",
+                                "Could not add the audio to the queue.").cause(&err)).await;
+                            continue;
+                        }
                         send_status(
                             &ui,
                             Event::error(
@@ -857,7 +887,7 @@ async fn run_network_with_output(
                 #[cfg(test)]
                 Some(NetworkCommand::EnqueueTestTrack(track)) => {
                     local_media.remember(&track);
-                    pending_tracks.push_back(futures::future::ready((None,Ok((track,None)))).boxed());
+                    pending_tracks.push_back(futures::future::ready(PendingTrack::Import(None,Ok((track,None)))).boxed());
                 }
                 #[cfg(test)]
                 Some(NetworkCommand::LearnTestCandidate(addr)) => swarm.remember_seed(addr),
@@ -896,6 +926,7 @@ async fn run_network_with_output(
                         room_identity: next.clone().map(|room| (room, swarm.signer())),
                         has_room_peers: false,
                         bilibili_tracks: Default::default(),
+                        queue_video: Default::default(),
                         #[cfg(test)]
                         test_media_url: None,
                         ..local_media
@@ -1092,13 +1123,33 @@ async fn run_network_with_output(
                     });
                     pending_tracks.push_back(
                         async move {
-                            (
+                            PendingTrack::Import(
                                 Some(import_id),
                                 task.await.map_err(anyhow::Error::from).and_then(|r| r),
                             )
                         }
                         .boxed(),
                     );
+                }
+                Some(NetworkCommand::EnqueueOnline { room, input, reply }) => {
+                    if swarm.room.as_ref() != Some(&room) {
+                        let _ = reply.send(Err("The room changed. Try again in the current room.".into()));
+                        continue;
+                    }
+                    let client = http_client.clone();
+                    let resolver = local_media.clone();
+                    let hint = bilibili::extract_bvid(&input);
+                    let known = music.queue.iter().map(|item| &item.track)
+                        .chain(music.playback_state().and_then(|s| s.track.as_ref()))
+                        .chain(buffer_coordinator.active().and_then(|op| op.state.track.as_ref()))
+                        .filter(|t| t.source_kind == "bilibili" && hint.as_ref() == Some(&t.bvid))
+                        .cloned().collect();
+                    pending_tracks.push_back(async move {
+                        let lookup = resolver.lookup_song(&client, &input, known);
+                        let result = time::timeout(Duration::from_secs(45), lookup).await
+                            .unwrap_or_else(|_| Err(anyhow!("song lookup timed out")));
+                        PendingTrack::Online(reply, result)
+                    }.boxed());
                 }
                 Some(NetworkCommand::EnqueueBilibili {
                     bvid,
@@ -1120,15 +1171,15 @@ async fn run_network_with_output(
                             Some(track) => Ok(track),
                             None => resolver.resolve(&client, &bvid, part, None).await,
                         };
-                        (None, track.map(|t| (t, None)))
+                        PendingTrack::Import(None, track.map(|t| (t, None)))
                     }.boxed());
                 }
                 Some(NetworkCommand::EnqueueNetease { song }) => {
-                    let client = local_media.netease_http.clone();
+                    let client = local_media.no_redirect_http.clone();
                     send_status(&ui, Event::detail("media.resolving", "Looking up audio on NetEase Music.")).await;
                     pending_tracks.push_back(async move {
                         let track = netease::resolve_track(&client, &song).await;
-                        (None, track.map(|t| (t, None)))
+                        PendingTrack::Import(None, track.map(|t| (t, None)))
                     }.boxed());
                 }
                 Some(NetworkCommand::ShowQueue) => {
@@ -4355,13 +4406,21 @@ async fn apply_wire_message(
             buffered_until_ms,
             ..
         } => {
-            ctx.playback_health.mark_status(
-                &session_id,
-                &peer_id,
-                status,
-                buffered_until_ms,
-                Instant::now(),
-            );
+            // A late report from the previous song must not clear current health.
+            let current = ctx
+                .buffer_coordinator
+                .active()
+                .map(|op| &op.state)
+                .or_else(|| ctx.music.playback_state());
+            if current.is_some_and(|state| state.session_id == session_id) {
+                ctx.playback_health.mark_status(
+                    &session_id,
+                    &peer_id,
+                    status,
+                    buffered_until_ms,
+                    Instant::now(),
+                );
+            }
             true
         }
         WireMessage::PlaybackBufferCancel {
@@ -5962,13 +6021,30 @@ async fn maybe_pause_for_buffer_health_loss(
         let _ = ui.send(UiEvent::PlaybackCache(None)).await;
         return Ok(());
     };
-    if current.leader_peer_id != local_peer_id.to_string() || !current.playing {
+    if !current.playing {
         return Ok(());
     }
 
     let Some(track) = current.track.as_ref() else {
         return Ok(());
     };
+    let local_id = local_peer_id.to_string();
+    if let Some(until) =
+        playback_health.take_pending_ready(&current.session_id, &local_id, Instant::now())
+    {
+        let _ = publish_playback_buffer_health(
+            swarm,
+            topic,
+            targets,
+            &current.session_id,
+            local_peer_id,
+            PlaybackBufferStatusKind::Ready,
+            Some(until),
+        );
+    }
+    if current.leader_peer_id != local_id {
+        return Ok(());
+    }
     let position_ms = playback_position_ms(&current, current_timestamp_micros());
     if position_ms >= track.duration_ms {
         return Ok(()); // Let the normal track-finished transition advance the queue.
@@ -8595,6 +8671,101 @@ mod tests {
             events,
             task,
         }
+    }
+
+    #[tokio::test]
+    async fn queue_input_waits_for_parts_without_blocking_the_room_or_leaking_across_joins() {
+        use crate::core::QueueReply;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let view = format!("http://{}/view", server.local_addr().unwrap());
+        let mut listener = spawn_test_backend("listener", "parts", vec![], vec![]);
+        wait_for_local_peer(&mut listener).await;
+        let limit = Duration::from_secs(6);
+        listener
+            .recv_matching(limit, |event| {
+                matches!(event, UiEvent::Queue(_)).then_some(())
+            })
+            .await;
+        let tx = listener.commands.clone();
+        tx.send(NetworkCommand::TestEnableMixer(Some(view)))
+            .await
+            .unwrap();
+        let submit = async |input: &str| {
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            tx.send(NetworkCommand::EnqueueOnline {
+                room: "parts".into(),
+                input: input.to_owned(),
+                reply,
+            })
+            .await
+            .unwrap();
+            rx
+        };
+        let lookup = submit("BV196Ex61ES1").await;
+        let (mut socket, _) = time::timeout(limit, server.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut request = [0; 4096];
+        time::timeout(limit, socket.read(&mut request))
+            .await
+            .unwrap()
+            .unwrap();
+        tx.send(NetworkCommand::ShowQueue).await.unwrap();
+        listener
+            .recv_matching(limit, |event| match event {
+                UiEvent::Queue(q) => Some(assert!(q.items.is_empty())),
+                _ => None,
+            })
+            .await;
+        let json = r#"{"code":0,"data":{"title":"Concert","pages":[{"cid":10,"part":"Intro","duration":35},{"cid":11,"part":"Finale","duration":91}]}}"#;
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                    json.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let QueueReply::ChoosePart { parts, title, bvid } = time::timeout(limit, lookup)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("multipart video must wait for selection")
+        };
+        assert_eq!(title, "Concert");
+        assert_eq!(bvid, "BV196Ex61ES1");
+        assert_eq!(parts.len(), 2);
+        assert_eq!(
+            (
+                parts[1].number,
+                parts[1].title.as_str(),
+                parts[1].duration_ms
+            ),
+            (2, "Finale", 91_000)
+        );
+        let invalid = submit("BV196Ex61ES1?p=3").await;
+        assert!(
+            time::timeout(limit, invalid)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err()
+                .contains("part")
+        );
+        let stale = submit("BV1xx411c7mD").await;
+        let _pending = time::timeout(limit, server.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        tx.send(NetworkCommand::LeaveRoom).await.unwrap();
+        assert!(time::timeout(limit, stale).await.unwrap().is_err());
+        listener.abort();
     }
 
     async fn wait_for_local_peer(backend: &mut TestBackend) -> PeerId {

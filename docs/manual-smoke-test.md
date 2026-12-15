@@ -98,6 +98,25 @@ existing chat history should leave the badge clear.
 4. Switch rooms and return. Confirm previous notices are gone, synchronized history
    and queue items appear silently, and no unread chat badge was set by notices.
 
+## Online song entry
+
+1. Paste a multipart Bilibili link with `?p=2` and extra share parameters.
+   Check that both autofill and paste show only the BV ID with `?p=2` and
+   the second part is added without a picker. Repeat with `?p=1`.
+2. Submit the bare BV ID. Cancel the picker and verify the queue is unchanged.
+   Reopen it, find a part by name or number and select it. Check its title and
+   duration. A single-part video should skip the picker.
+   Try a long video title and over 100 parts in a short window. The whole
+   title should wrap above the search field as the part list scrolls.
+3. In the same field try a numeric NetEase song ID, a NetEase song URL and a
+   Bilibili share containing a `bili2233.cn` or `b23.tv` link. Confirm the
+   NetEase URL becomes just the song ID. While resolving,
+   verify the animated indicator, disabled edits and no duplicate addition on
+   repeated Enter. Playback and chat should remain responsive.
+4. Submit an invalid part or broken link. Check that the input is retained,
+   an error is visible and retry works. Leave the room during an outstanding
+   request and confirm nothing appears in the next room.
+
 ## Queue Rules
 
 1. Peer A enqueues a Bilibili track.
@@ -140,6 +159,9 @@ Capture on failure:
 5. Keep Peer A and Peer B connected.
 6. Start another track and request skip while at least one peer is still
    streaming/preparing audio.
+7. With two peers on a fast connection, play a track longer than a minute.
+   Watch both cache bars for 40 seconds. After the initial fill, each should
+   advance in roughly three-second batches without a room buffering pause.
 
 Pass signals:
 

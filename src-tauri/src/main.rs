@@ -291,6 +291,20 @@ async fn set_media_upload_limit(state: State<'_, BackendState>, kib: usize) -> R
     send_command(&state, NetworkCommand::MediaUploadLimit(kib)).await
 }
 #[tauri::command]
+async fn enqueue_online(
+    state: State<'_, BackendState>,
+    room: String,
+    input: String,
+) -> Result<light_ear::core::QueueReply, String> {
+    let (reply, result) = tokio::sync::oneshot::channel();
+    send_command(&state, NetworkCommand::EnqueueOnline { room, input, reply }).await?;
+    tokio::time::timeout(Duration::from_secs(60), result)
+        .await
+        .map_err(|_| "Song lookup timed out. Try again.".to_string())?
+        .map_err(|_| "Song lookup was canceled.".to_string())?
+}
+
+#[tauri::command]
 async fn enqueue_bilibili(
     state: State<'_, BackendState>,
     bvid: String,
@@ -898,6 +912,7 @@ fn main() {
             enqueue_local_audio,
             cancel_audio_import,
             set_media_upload_limit,
+            enqueue_online,
             enqueue_bilibili,
             enqueue_netease,
             read_clipboard_text,

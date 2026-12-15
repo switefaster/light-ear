@@ -484,6 +484,26 @@ pub enum WireMessage {
     },
 }
 
+#[derive(Debug, Serialize)]
+pub struct VideoPart {
+    pub number: usize,
+    pub title: String,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum QueueReply {
+    Queued,
+    ChoosePart {
+        bvid: String,
+        title: String,
+        parts: Vec<VideoPart>,
+    },
+}
+
+pub type QueueResponder = tokio::sync::oneshot::Sender<Result<QueueReply, String>>;
+
 #[derive(Debug)]
 pub enum NetworkCommand {
     #[cfg(test)]
@@ -505,6 +525,11 @@ pub enum NetworkCommand {
     JoinRoom(String),
     LeaveRoom,
     Chat(String),
+    EnqueueOnline {
+        room: String,
+        input: String,
+        reply: QueueResponder,
+    },
     EnqueueBilibili {
         bvid: String,
         part: usize,

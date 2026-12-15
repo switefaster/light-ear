@@ -222,7 +222,9 @@ Current rules:
   `PlaybackBufferHealth` publishes are rate-limited so fast decode/download
   progress cannot fill gossipsub peer queues. Status changes publish
   immediately. Ordinary progress requires a wall-clock interval and actual
-  buffer advancement. Ready coverage reaching track end is sent immediately
+  buffer advancement. After one second the playback tick sends the latest
+  coalesced ready position even when the decoder is idle. Ignore reports for
+  other sessions. Ready coverage reaching track end is sent immediately
   once. The leader caps both fresh and stale buffer requirements at the track
   duration. At decoder EOF, a subsecond difference from the whole-second
   Bilibili duration counts as complete for health. The desktop still receives
@@ -304,7 +306,7 @@ Temporary pieces and inclusion proofs share a 512 MiB disk budget. Decoder reque
 
 At start, the coordinator publishes the queue removal before the playback commit. A foreign helper can briefly see the track in neither snapshot. Helpers use these observations only for cache cleanup. After one media request timeout without a newer snapshot, the helper prunes against the combined queue, playback, active requests and pending uploads. Route and lease checks still apply on every request and upload. Loss of the forwarding lease and the 90-second idle expiry bypass the snapshot grace period.
 
-When the active window reaches its adaptive refill threshold with spare delivery capacity or is buffered through its end, each listener can prefetch the first 2 MiB of the next two queue entries, one at a time. A verified shorter final range covers an entire small file. The player retains the bytes with the local media source and its verified length for up to ten minutes. Queue changes evict displaced entries and foreground buffering cancels pending work. At the next start the normal decoder consumes the cached opening and the downloader continues with missing ranges. Readiness and the room start anchor still come from the usual buffer quorum.
+When the active window reaches the 15-second high watermark plus its adaptive margin with spare delivery capacity or is buffered through its end, each listener can prefetch the first 2 MiB of the next two queue entries, one at a time. A verified shorter final range covers an entire small file. The player retains the bytes with the local media source and its verified length for up to ten minutes. Queue changes evict displaced entries and foreground buffering cancels pending work. At the next start the normal decoder consumes the cached opening and the downloader continues with missing ranges. Readiness and the room start anchor still come from the usual buffer quorum.
 
 For DASH audio with a complete MP4 movie header and segment index in the cached opening, the decoder can read the first fragment immediately at position zero. Seeks and other MP4 layouts use the seekable format probe.
 
@@ -331,7 +333,7 @@ AAC decoding is feature-gated. Default local builds use Symphonia's native AAC d
 
 Range fetch and decode run outside the main swarm event loop. Skip/cancel/vote messages can arrive while media work is in flight. Player events must be checked against the current session id, operation id, and track id before changing quorum or playback state.
 
-Long media uses a rolling in-memory byte cache and PCM window. Decoder-requested offsets and initialization metadata survive eviction outside the estimated playback window. The downloader caps speculative lookahead at 8 MiB and validates the status, byte span and body size for every partial response. Room readiness stays at 12 seconds and the low and high health watermarks stay at 5 and 15 seconds. The local decoder targets 30 seconds ahead and resumes at 15 seconds. Measured delay and instability can raise both by up to 15 seconds. Periodic clock updates and authoritative snapshots share one synchronization path. A follower keeps its progressing decoder across quorum commit and joins the moving room clock once ready. Allow at most two rebases for a decoder stranded behind the clock, retaining the operation, byte cache and original 90-second bound.
+Long media uses a rolling in-memory byte cache and PCM window. Decoder-requested offsets and initialization metadata survive eviction outside the estimated playback window. The downloader caps speculative lookahead at 8 MiB and validates the status, byte span and body size for every partial response. Room readiness stays at 12 seconds and the low and high health watermarks stay at 5 and 15 seconds. The HTTP prefetch window and local decoder target 30 seconds ahead and resume at 27 seconds. Measured delay and instability can raise both decoded thresholds by up to 15 seconds. Periodic clock updates and authoritative snapshots share one synchronization path. A follower keeps its progressing decoder across quorum commit and joins the moving room clock once ready. Allow at most two rebases for a decoder stranded behind the clock, retaining the operation, byte cache and original 90-second bound.
 
 Audio output device errors are recoverable on the affected listener. When the
 rodio/cpal stream reports an error, the backend reopens the selected output or
@@ -403,10 +405,26 @@ system notification to each eligible listener who still needs to vote. Its text
 uses the action description only. Ballot updates stay in the voting dialog.
 These notices never enter shared history, unread counts or room messages.
 
+The queue drawer submits one input through the asynchronous `enqueue_online`
+command. The backend recognizes NetEase song links and numeric IDs, Bilibili
+video links and BV IDs. It manually follows up to eight HTTPS redirects on
+recognized Bilibili hosts, retaining an explicit one-based part. Without one,
+multipart videos return a list of titles, part numbers and durations before
+any media lookup. The requester chooses a part and resubmits `BV…?p=N`.
+One recent video metadata response is reusable within the room for two minutes.
+
+`src/queue_lookup.rs` uses the ordered import stream, including the shared
+Bilibili cooldown. Each request has a 45-second lookup deadline and a room-bound
+reply. Room changes discard pending lookups. The form unlocks on a part list,
+an error or a confirmed queue addition. Pasted links and redirects stay local.
+
 Clipboard-based queue auto-fill uses a Rust-side Tauri clipboard-manager command
 first, with WebView `navigator.clipboard` only as a fallback. The Rust command
 runs clipboard reads off the main thread so Linux clipboard providers cannot
-freeze the app while serving data.
+freeze the app while serving data. Autofill and explicit paste shorten recognized
+video links to the BV ID with any explicit part parameters, and NetEase song
+links to the decimal ID. Short links keep the path and query until resolution.
+Bare numbers are accepted on manual entry only.
 
 The desktop UI should keep these behaviours:
 

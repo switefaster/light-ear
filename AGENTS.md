@@ -54,7 +54,8 @@ boundaries:
   concurrent starts and restart behavior. Both CI workflows run these tests.
 - `cargo check --manifest-path src-tauri\Cargo.toml`
 - `npm.cmd run build`
-- `node --test desktop/src/activity.test.js desktop/src/topology.test.js` for room notices, local traffic display and accounting.
+- `node --test desktop/src/queueInput.test.js desktop/src/activity.test.js desktop/src/topology.test.js` for queue entry, room notices, local traffic display and accounting.
+- `cargo test --lib --locked queue_input` for URL parsing, short-link redirects, Bilibili parts and cancellation on room changes.
 - `cargo test --locked --manifest-path src-tauri/Cargo.toml` for native desktop checks including vote notification deduplication.
 - `cargo test --lib --locked two_one_mbps_circuits_sustain_full_quality_together` and `cargo test --lib --locked slow_listener_uses_signed_opus_without_restarting_the_room` exercise shaped routes and the signed fallback. Both desktop builds need CMake, a native compiler and the bundled Opus notices.
 - `cargo test --lib --locked three_relays_move_verified_pieces_off_a_congested_circuit` for automatic relay balancing with shaped loopback traffic.
@@ -196,6 +197,9 @@ Keep their real libp2p transports and run the full suite with both decoder confi
   through the normal buffer quorum path. Health/cache progress updates must be
   rate-limited before gossipsub publish; UI-local cache updates may be more
   frequent, but room health messages should not be emitted per decoded packet.
+  Flush the latest coalesced ready position on the playback tick after one
+  second even if decoding went idle. Ignore reports for superseded sessions.
+  Refill the 30–45 second decoded window after three seconds of consumption.
   Cap both the low watermark and the extra margin for stale reports at track
   end. Publish final ready coverage once even if the last progress update was
   recent. Keep the UI cache range sample-accurate.
@@ -308,7 +312,14 @@ Keep their real libp2p transports and run the full suite with both decoder confi
 - Native taskbar and Dock progress follows the playback view. Only a newly
   inserted live chat from another peer can mark the minimized window unread.
   Clear the hint on focus, room change, and backend shutdown.
-- Clipboard-based Bilibili auto-fill should use the Tauri clipboard-manager
+- The online queue field accepts both providers through `enqueue_online`. Keep
+  resolution in the ordered background work in `src/queue_lookup.rs`. Preserve
+  explicit one-based Bilibili parts, including P1, and ask for a selection only
+  when a multipart video has no explicit part. Check every short-link hop
+  before following it. Keep queue edits locked until the request settles.
+  Use the same local link compaction for autofill and paste. Retain explicit
+  part parameters for native validation and leave redirect resolution to Add.
+- Clipboard-based queue auto-fill should use the Tauri clipboard-manager
   command first and fall back to the WebView `navigator.clipboard` API only if
   the command fails. On Linux, clipboard reads must not run on the main thread.
 - Peer display names are UI aliases learned from name claims and chat/history

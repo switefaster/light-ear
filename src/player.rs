@@ -41,7 +41,9 @@ use crate::{
 
 const MEDIA_RANGE_FETCH_ATTEMPTS: usize = 3;
 const STREAM_BUFFER_TARGET_MS: u64 = media_cache::HIGH_WATERMARK_MS * 2;
-const STREAM_BUFFER_RESUME_MS: u64 = media_cache::HIGH_WATERMARK_MS;
+// Refill in short batches so a slow request still has most of the window to
+// finish. Keep the same headroom for the HTTP cache and decoded audio.
+const STREAM_BUFFER_RESUME_MS: u64 = STREAM_BUFFER_TARGET_MS - 3_000;
 const STREAM_PCM_RETAIN_BEHIND_MS: u64 = media_cache::LOW_WATERMARK_MS;
 const STREAM_PCM_TRIM_GRANULARITY_MS: u64 = 1_000;
 const STREAM_BYTE_RETAIN_BEHIND_BYTES: u64 = media_cache::STREAM_CHUNK_BYTES * 4;
@@ -3245,6 +3247,25 @@ fn send_download_event(
     });
 }
 
+fn decode_window_full(
+    position_ms: u64,
+    buffered_until_ms: u64,
+    duration_ms: u64,
+    extra_ms: u64,
+    waiting: bool,
+) -> bool {
+    let target = STREAM_BUFFER_TARGET_MS + extra_ms;
+    if duration_ms.saturating_sub(position_ms) <= target {
+        return false; // Decode through EOF, including any fractional tail.
+    }
+    let ahead = buffered_until_ms.saturating_sub(position_ms);
+    if waiting {
+        ahead > STREAM_BUFFER_RESUME_MS + extra_ms
+    } else {
+        ahead >= target
+    }
+}
+
 fn throttle_streaming_decode(
     pcm: &SharedPcm,
     playback_position: &AtomicU64,
@@ -3261,21 +3282,17 @@ fn throttle_streaming_decode(
         pcm.trim_before(current_position_ms, STREAM_PCM_RETAIN_BEHIND_MS);
         let buffered_until_ms = pcm.buffered_until_ms().min(duration_ms);
         let extra = pcm.inner.0.lock().unwrap().extra_ms;
-        let target_until_ms = current_position_ms
-            .saturating_add(STREAM_BUFFER_TARGET_MS + extra)
-            .min(duration_ms);
-        if target_until_ms >= duration_ms || (!full && buffered_until_ms < target_until_ms) {
+        if !decode_window_full(
+            current_position_ms,
+            buffered_until_ms,
+            duration_ms,
+            extra,
+            full,
+        ) {
             return;
         }
 
         full = true;
-        let resume_until_ms = current_position_ms
-            .saturating_add(STREAM_BUFFER_RESUME_MS + extra)
-            .min(duration_ms);
-        if buffered_until_ms <= resume_until_ms {
-            return;
-        }
-
         std::thread::sleep(Duration::from_millis(STREAM_DECODE_IDLE_SLEEP_MS));
     }
 }
@@ -4340,6 +4357,25 @@ pub(crate) mod tests {
         assert!(!stream_pcm_ready_for_position(&pcm, 29_900, 31_000));
         assert!(!stream_pcm_ready_for_position(&pcm, 27_500, 30_000));
         assert_eq!(stream_pcm_cache_window(&pcm, 30_000), (28_000, 29_300));
+    }
+
+    #[test]
+    fn full_decode_window_refills_after_three_seconds_of_playback() {
+        for extra in [0, 3_500, 15_000] {
+            let end = 30_000 + extra;
+            let full = |position, until, waiting| {
+                decode_window_full(position, until, 120_000, extra, waiting)
+            };
+            assert!(!full(0, end - 1, false));
+            assert!(full(0, end, false));
+            assert!(full(2_999, end, true));
+            assert!(!full(3_000, end, true));
+            assert!(!full(3_000, end + 1, false));
+            assert!(full(3_000, end + 3_000, false));
+            assert!(!decode_window_full(0, end, end, extra, true));
+        }
+        // A raised adaptive target wakes a decoder already at the normal limit.
+        assert!(!decode_window_full(0, 30_000, 120_000, 5_000, true));
     }
 
     #[test]

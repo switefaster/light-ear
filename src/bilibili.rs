@@ -45,9 +45,28 @@ struct BilibiliResult<T> {
 }
 
 #[derive(Debug, Deserialize)]
-struct BilibiliVideoInfo {
+pub(crate) struct BilibiliVideoInfo {
     pages: Vec<BilibiliVideoPage>,
     title: String,
+}
+
+impl BilibiliVideoInfo {
+    pub(crate) fn picker(&self, bvid: &str) -> Option<crate::core::QueueReply> {
+        (self.pages.len() > 1).then(|| crate::core::QueueReply::ChoosePart {
+            bvid: bvid.to_owned(),
+            title: self.title.clone(),
+            parts: self
+                .pages
+                .iter()
+                .enumerate()
+                .map(|(i, page)| crate::core::VideoPart {
+                    number: i + 1,
+                    title: page.part.clone(),
+                    duration_ms: page.duration.saturating_mul(1000),
+                })
+                .collect(),
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -239,38 +258,119 @@ pub fn client() -> Result<Client> {
         .context("failed to build bilibili http client")
 }
 
-pub async fn extract_bvid_from_text_or_short_link(
-    client: &Client,
-    text: &str,
-) -> Result<Option<String>> {
-    if let Some(bvid) = extract_bvid(text) {
-        return Ok(Some(bvid));
-    }
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SongInput {
+    Bilibili { bvid: String, part: Option<usize> },
+    Netease(String),
+}
 
-    for url in bilibili_short_urls(text).into_iter().take(3) {
-        let response = client
-            .get(url.as_str())
-            .header(ACCEPT, BILIBILI_API_ACCEPT)
-            .header(REFERER, BILIBILI_ORIGIN)
-            .send()
+fn url_part(url: &Url) -> Result<Option<usize>> {
+    let mut part = None;
+    for (_, value) in url
+        .query_pairs()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("p"))
+    {
+        let number = value
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n > 0 && value.bytes().all(|b| b.is_ascii_digit()))
+            .context("invalid Bilibili part")?;
+        anyhow::ensure!(part.is_none_or(|n| n == number), "invalid Bilibili part");
+        part = Some(number);
+    }
+    Ok(part)
+}
+
+fn video_host(url: &Url) -> bool {
+    url.host_str()
+        .is_some_and(|host| host == "bilibili.com" || host.ends_with(".bilibili.com"))
+}
+
+async fn follow_video_link<F: std::future::Future<Output = Result<String>> + Send>(
+    mut url: Url,
+    mut location: impl FnMut(Url) -> F,
+) -> Result<SongInput> {
+    let mut part = None;
+    let mut visited = std::collections::HashSet::new();
+    loop {
+        anyhow::ensure!(
+            matches!(url.scheme(), "http" | "https")
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.port().is_none()
+                && (video_host(&url) || is_bilibili_short_url(&url)),
+            "unsupported Bilibili redirect"
+        );
+        url.set_scheme("https")
+            .map_err(|_| anyhow!("invalid Bilibili link"))?;
+        part = part.or(url_part(&url)?);
+        if video_host(&url)
+            && let Some(bvid) = extract_bvid(url.path())
+        {
+            return Ok(SongInput::Bilibili { bvid, part });
+        }
+        url.set_fragment(None);
+        anyhow::ensure!(
+            visited.len() < 8 && visited.insert(url.clone()),
+            "Bilibili redirect loop"
+        );
+        let next = location(url.clone()).await?;
+        url = url.join(&next)?;
+    }
+}
+
+pub(crate) async fn song_input(no_redirect_http: &Client, text: &str) -> Result<SongInput> {
+    let text = text.trim();
+    anyhow::ensure!(!text.is_empty() && text.len() <= 8192, "invalid song input");
+    if text.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(SongInput::Netease(text.to_owned()));
+    }
+    let mut has_link = false;
+    for url in share_urls(text) {
+        has_link = true;
+        if matches!(
+            url.host_str(),
+            Some("music.163.com" | "y.music.163.com" | "163cn.tv")
+        ) {
+            return Ok(SongInput::Netease(url.into()));
+        }
+        if is_bilibili_short_url(&url) || video_host(&url) {
+            // Inspect every Location before following it, including intermediate
+            // short links. Stop at the video URL without downloading its HTML.
+            return follow_video_link(url, |url| async move {
+                let response = no_redirect_http
+                    .get(url)
+                    .header(USER_AGENT, BILIBILI_UA)
+                    .header(REFERER, BILIBILI_HOME)
+                    .timeout(std::time::Duration::from_secs(8))
+                    .send()
+                    .await?;
+                anyhow::ensure!(
+                    response.status().is_redirection(),
+                    "unresolved Bilibili link"
+                );
+                Ok(response
+                    .headers()
+                    .get(LOCATION)
+                    .context("missing redirect")?
+                    .to_str()?
+                    .to_owned())
+            })
             .await
-            .with_context(|| format!("failed to resolve bilibili short link {url}"))?;
-
-        if let Some(bvid) = extract_bvid(response.url().as_str()) {
-            return Ok(Some(bvid));
-        }
-
-        if let Some(location) = response.headers().get(LOCATION).and_then(|value| {
-            value
-                .to_str()
-                .ok()
-                .and_then(|location| extract_bvid(location))
-        }) {
-            return Ok(Some(location));
+            .context("could not resolve Bilibili link");
         }
     }
-
-    Ok(None)
+    anyhow::ensure!(!has_link, "invalid song input");
+    let bvid = extract_bvid(text).context("invalid song input")?;
+    let part = if text
+        .get(..BVID_LEN)
+        .is_some_and(|id| id.eq_ignore_ascii_case(&bvid))
+    {
+        url_part(&Url::parse(&format!("{BILIBILI_HOME}video/{text}"))?)?
+    } else {
+        None
+    };
+    Ok(SongInput::Bilibili { bvid, part })
 }
 
 pub fn extract_bvid(text: &str) -> Option<String> {
@@ -310,13 +410,7 @@ pub async fn resolve_track(
     bvid: &str,
     part_index: usize,
 ) -> Result<PlaybackTrack> {
-    resolve_track_from_view(
-        client,
-        bvid,
-        part_index,
-        &format!("{BILIBILI_API}/web-interface/view"),
-    )
-    .await
+    resolve_track_from_view(client, bvid, part_index, VIDEO_INFO_URL).await
 }
 
 pub(crate) async fn resolve_track_from_view(
@@ -325,6 +419,17 @@ pub(crate) async fn resolve_track_from_view(
     part_index: usize,
     view_url: &str,
 ) -> Result<PlaybackTrack> {
+    let video = video_info(client, bvid, view_url).await?;
+    resolve_video_part(client, bvid, part_index, &video).await
+}
+
+pub(crate) const VIDEO_INFO_URL: &str = "https://api.bilibili.com/x/web-interface/view";
+
+pub(crate) async fn video_info(
+    client: &Client,
+    bvid: &str,
+    view_url: &str,
+) -> Result<BilibiliVideoInfo> {
     let referer = video_referer(bvid);
     let video = bilibili_api_get(client, view_url.to_owned(), &referer)
         .query(&[("bvid", bvid)])
@@ -333,6 +438,17 @@ pub(crate) async fn resolve_track_from_view(
         .read_result::<BilibiliVideoInfo>("video info")
         .await?;
 
+    anyhow::ensure!(!video.pages.is_empty(), "Bilibili video has no parts");
+    Ok(video)
+}
+
+pub(crate) async fn resolve_video_part(
+    client: &Client,
+    bvid: &str,
+    part_index: usize,
+    video: &BilibiliVideoInfo,
+) -> Result<PlaybackTrack> {
+    let referer = video_referer(bvid);
     let page = video
         .pages
         .get(part_index)
@@ -602,21 +718,20 @@ fn video_referer(bvid: &str) -> String {
     format!("https://www.bilibili.com/video/{bvid}/")
 }
 
-fn bilibili_short_urls(text: &str) -> Vec<Url> {
-    text.split_whitespace()
+fn share_urls(text: &str) -> impl Iterator<Item = Url> + '_ {
+    text.split(|ch: char| ch.is_whitespace() || is_url_hard_stop_char(ch))
         .filter_map(|token| {
             let token = token.trim_matches(is_url_trim_char);
-            let start = token.find("https://").or_else(|| token.find("http://"))?;
-            let candidate = &token[start..];
-            let end = candidate
-                .char_indices()
-                .find_map(|(index, ch)| is_url_hard_stop_char(ch).then_some(index))
-                .unwrap_or(candidate.len());
-            let candidate = candidate[..end].trim_matches(is_url_trim_char);
-            let url = Url::parse(candidate).ok()?;
-            is_bilibili_short_url(&url).then_some(url)
+            let lower = token.to_ascii_lowercase();
+            if let Some(start) = lower.find("https://").or_else(|| lower.find("http://")) {
+                return Url::parse(&token[start..]).ok();
+            }
+            let (host, _) = token.split_once('/')?;
+            if !host.contains('.') {
+                return None;
+            }
+            Url::parse(&format!("https://{token}")).ok()
         })
-        .collect()
 }
 
 fn is_bilibili_short_url(url: &Url) -> bool {
@@ -851,15 +966,116 @@ mod tests {
         assert_eq!(extract_bvid("BV196Ex61ES10").as_deref(), None);
     }
 
+    #[tokio::test]
+    async fn queue_input_accepts_bv_and_song_ids_and_preserves_only_explicit_parts() {
+        let client = crate::netease::client().unwrap();
+        let song_input = |text| super::song_input(&client, text);
+        let video = |part| SongInput::Bilibili {
+            bvid: "BV196Ex61ES1".to_owned(),
+            part,
+        };
+        for (input, part) in [
+            (" bv196Ex61ES1 ", None),
+            ("BV196Ex61ES1?p=2", Some(2)),
+            ("https://www.bilibili.com/video/BV196Ex61ES1/?t=23", None),
+            ("https://m.bilibili.com/video/BV196Ex61ES1?p=1", Some(1)),
+            (
+                "分享【https://www.bilibili.com/video/BV196Ex61ES1/?share=abc&p=12&t=23】",
+                Some(12),
+            ),
+            ("www.bilibili.com/video/BV196Ex61ES1?p=8#reply", Some(8)),
+        ] {
+            assert_eq!(song_input(input).await.unwrap(), video(part), "{input}");
+        }
+        for bad in [
+            "",
+            "BV196Ex61ES1?p=0",
+            "https://www.bilibili.com/video/BV196Ex61ES1?p=x",
+            "https://www.bilibili.com/video/BV196Ex61ES1?p=2&p=3",
+            "https://example.org/video/BV196Ex61ES1",
+            "track 123",
+        ] {
+            assert!(song_input(bad).await.is_err(), "{bad}");
+        }
+        for input in [
+            "420664",
+            "https://music.163.com/#/song?id=420664",
+            "https://163cn.tv/abc",
+        ] {
+            assert_eq!(
+                song_input(input).await.unwrap(),
+                SongInput::Netease(input.to_owned())
+            );
+        }
+        assert_eq!(
+            song_input("分享歌曲 https://y.music.163.com/m/song?id=420664，来自音乐")
+                .await
+                .unwrap(),
+            SongInput::Netease("https://y.music.163.com/m/song?id=420664".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn queue_input_follows_bili2233_redirects_and_stops_at_the_video() {
+        let mut requests = Vec::new();
+        let result = follow_video_link(Url::parse("http://bili2233.cn/one").unwrap(), |url| {
+            requests.push(url.to_string());
+            let next = match requests.len() {
+                1 => "/two",
+                2 => "//b23.tv/three",
+                3 => "https://www.bilibili.com/video/BV196Ex61ES1/?source=share&p=4",
+                _ => panic!("unnecessary request for the video page"),
+            };
+            std::future::ready(Ok(next.to_owned()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            requests,
+            [
+                "https://bili2233.cn/one",
+                "https://bili2233.cn/two",
+                "https://b23.tv/three"
+            ]
+        );
+        assert_eq!(
+            result,
+            SongInput::Bilibili {
+                bvid: "BV196Ex61ES1".into(),
+                part: Some(4)
+            }
+        );
+        for dest in [
+            "https://b23.tv/repeat",
+            "https://www.bilibili.com.evil.test/video/BV196Ex61ES1",
+            "https://b23.tv:5000/foo",
+            "https://user@bili2233.cn/bar",
+            "file:///foo",
+        ] {
+            let mut count = 0;
+            let result = follow_video_link(Url::parse("https://b23.tv/repeat").unwrap(), |_| {
+                count += 1;
+                std::future::ready(Ok(dest.into()))
+            })
+            .await;
+            assert!(result.is_err());
+            assert_eq!(count, 1);
+        }
+    }
+
     #[test]
     fn bilibili_short_urls_extracts_known_short_link_hosts() {
-        let urls = bilibili_short_urls(
+        let urls: Vec<_> = share_urls(
             "复制链接 https://b23.tv/abc123，更多文本 https://example.test/BV196Ex61ES1",
-        );
+        )
+        .filter(is_bilibili_short_url)
+        .collect();
         assert_eq!(urls.len(), 1);
         assert_eq!(urls[0].as_str(), "https://b23.tv/abc123");
 
-        let urls = bilibili_short_urls("【https://bili2233.cn/xyz987】");
+        let urls: Vec<_> = share_urls("【https://bili2233.cn/xyz987】")
+            .filter(is_bilibili_short_url)
+            .collect();
         assert_eq!(urls.len(), 1);
         assert_eq!(urls[0].host_str(), Some("bili2233.cn"));
     }

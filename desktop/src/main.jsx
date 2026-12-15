@@ -33,6 +33,7 @@ import {
 import "./styles.css";
 import { addNotice, roomActivity, updateMembership, updateNames, updateQueue, updateVote } from "./activity.js";
 import { deliveryLabel } from "./topology.js";
+import { clipboardSong, filterParts, partInput } from "./queueInput.js";
 import TopologyDialog from "./TopologyDialog.jsx";
 import StatusLog from "./StatusLog.jsx";
 import SettingsDialog from "./SettingsDialog.jsx";
@@ -1038,58 +1039,57 @@ function SeekBar({ playback, progress, cacheRange, onSeekRequest }) {
 }
 
 function QueueDrawer({ open, room, items, localPeerId, callCommand, onClose, onRequestMove, displayName }) {
-  const [queueForm, setQueueForm] = useState({ bvid: "", part: "" });
-  const [source, setSource] = useState("bilibili");
-  const [neteaseSong, setNeteaseSong] = useState("");
-  const isNetease = source === "netease";
-  const clipboardBvidRef = useRef("");
+  const [input, setInput] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [picker, setPicker] = useState(null);
+  const [error, setError] = useState("");
+  const pending = useRef(false);
+  const edited = useRef(false);
   const drawerRef = useRef(null);
+  const inputRef = useRef(null);
 
   useEffect(() => {
-    if (!open) return undefined;
-
+    if (!open) return;
     const opener = document.activeElement;
     drawerRef.current.querySelector(".drawer-head button")?.focus();
     let cancelled = false;
-    resolveBilibiliBvidFromClipboard().then((bvid) => {
-      if (cancelled || !bvid) return;
-
-      setQueueForm((current) => {
-        const currentBvid = current.bvid.trim();
-        if (currentBvid && currentBvid !== clipboardBvidRef.current) {
-          return current;
-        }
-        if (currentBvid === bvid) {
-          return current;
-        }
-
-        clipboardBvidRef.current = bvid;
-        return { ...current, bvid };
+    if (!edited.current && !pending.current) {
+      readClipboardText().then(text => {
+        if (cancelled || edited.current || pending.current) return;
+        const song = clipboardSong(text);
+        if (song) setInput(song);
       });
-    });
-
+    }
     return () => {
       cancelled = true;
       if (opener?.isConnected) opener.focus();
     };
   }, [open]);
 
-  async function enqueue(event) {
-    event.preventDefault();
-    if (isNetease) {
-      const song = neteaseSong.trim();
-      if (song && await callCommand("enqueue_netease", { song })) setNeteaseSong("");
-      return;
-    }
-    const bvid = queueForm.bvid.trim();
-    if (!bvid) return;
-    const queued = await callCommand("enqueue_bilibili", {
-      bvid,
-      part: numberOrNull(queueForm.part),
-    });
-    if (queued) {
-      clipboardBvidRef.current = "";
-      setQueueForm({ bvid: "", part: "" });
+  async function enqueue(value) {
+    const song = value.trim();
+    if (!song || pending.current) return;
+    pending.current = true;
+    edited.current = true;
+    setPicker(null);
+    setInput(song);
+    setError("");
+    setBusy(true);
+    try {
+      const result = await invoke("enqueue_online", { input: song, room: room.active });
+      if (result.kind === "choose_part") {
+        setPicker(result);
+        return;
+      }
+      if (result.kind !== "queued") throw new Error("Could not add the song.");
+      setInput("");
+      edited.current = false;
+    } catch (reason) {
+      setError(formatError(reason));
+    } finally {
+      pending.current = false;
+      setBusy(false);
+      requestAnimationFrame(() => inputRef.current?.focus());
     }
   }
 
@@ -1105,7 +1105,8 @@ function QueueDrawer({ open, room, items, localPeerId, callCommand, onClose, onR
         onKeyDown={event => {
           if (event.key === "Escape") { event.preventDefault(); onClose(); }
           if (event.key !== "Tab") return;
-          const controls = event.currentTarget.querySelectorAll("button:not(:disabled), input:not(:disabled), select:not(:disabled), [tabindex='0']");
+          const controls = [...event.currentTarget.querySelectorAll("button:not(:disabled), input:not(:disabled), [tabindex='0']")]
+            .filter(control => !control.closest("[inert]"));
           const first = controls[0], last = controls[controls.length - 1];
           if (event.shiftKey && event.target === first) { event.preventDefault(); last.focus(); }
           if (!event.shiftKey && event.target === last) { event.preventDefault(); first.focus(); }
@@ -1118,45 +1119,43 @@ function QueueDrawer({ open, room, items, localPeerId, callCommand, onClose, onR
           </IconButton>
         </div>
 
-        <form className="queue-add-form" onSubmit={enqueue}>
+        <form className="queue-add-form" onSubmit={event => { event.preventDefault(); enqueue(input); }}>
           <div className="queue-source-row">
-            <select aria-label="Music source" value={source} onChange={event => setSource(event.target.value)}>
-              <option value="bilibili">Bilibili</option>
-              <option value="netease">NetEase Music</option>
-            </select>
-            <button className="local-audio-button" type="button" onClick={() => callCommand("enqueue_local_audio", { room: room.active, id: crypto.randomUUID() })}>
+            <label htmlFor="queue-song">Bilibili or NetEase Music</label>
+            <button className="local-audio-button" type="button" disabled={busy}
+              onClick={() => callCommand("enqueue_local_audio", { room: room.active, id: crypto.randomUUID() })}>
               <FileAudio size={15} aria-hidden="true" /> Add local audio
             </button>
           </div>
-          <div className={`queue-add-row${isNetease ? " netease" : ""}`}>
-            <input
-              value={isNetease ? neteaseSong : queueForm.bvid}
-              autoComplete="off"
-              placeholder={isNetease ? "Song ID or link" : "BV ID"}
-              aria-label={isNetease ? "NetEase song ID or link" : "Bilibili BV id"}
-              onChange={(event) => {
-                if (isNetease) {
-                  setNeteaseSong(event.target.value);
-                } else {
-                  clipboardBvidRef.current = "";
-                  setQueueValue(setQueueForm, "bvid", event.target.value);
-                }
-              }}
-            />
-            {!isNetease && <input
-              value={queueForm.part}
-              type="number"
-              min="1"
-              placeholder="Part"
-              aria-label="Part"
-              onChange={(event) => setQueueValue(setQueueForm, "part", event.target.value)}
-            />}
-            <button className="btn primary" type="submit" disabled={!(isNetease ? neteaseSong : queueForm.bvid).trim()}>
-              <Plus size={15} aria-hidden="true" />
-              Add
+          <div className="queue-add-row" aria-busy={busy}>
+            <div className="queue-input">
+              <input id="queue-song" ref={inputRef} type="text" autoComplete="off" spellCheck={false}
+                value={input} disabled={busy} placeholder="Paste a link, BV ID or song ID"
+                aria-invalid={!!error} aria-describedby={error ? "queue-error" : undefined}
+                onPaste={event => {
+                  const song = clipboardSong(event.clipboardData.getData("text/plain"));
+                  if (!song) return;
+                  event.preventDefault();
+                  edited.current = true;
+                  setInput(song);
+                  setError("");
+                }}
+                onChange={event => {
+                  edited.current = true;
+                  setInput(event.target.value);
+                  setError("");
+                }} />
+              {busy && <span className="queue-resolving" role="status">
+                <span className="queue-waves" aria-hidden="true"><i /><i /><i /><i /><i /></span>
+                Resolving song…
+              </span>}
+            </div>
+            <button className="btn primary" type="submit" disabled={busy || !input.trim()}>
+              <Plus size={15} aria-hidden="true" /> Add
             </button>
           </div>
-          {Object.keys(room.audioImports).length > 0 && <div className="audio-imports">
+          {error && <p className="queue-error" id="queue-error" role="alert">{error}</p>}
+          {Object.keys(room.audioImports).length > 0 && <div className="audio-imports" inert={busy}>
             {Object.values(room.audioImports).map(item => <div className="audio-import" key={item.id}>
               <span title={item.title}>{item.title}</span>
               <span>{item.percent}%</span>
@@ -1168,6 +1167,7 @@ function QueueDrawer({ open, room, items, localPeerId, callCommand, onClose, onR
 
         <div className="queue-section-head"><h3>Up next</h3><span>{items.length} {items.length === 1 ? "track" : "tracks"}</span></div>
         <QueueList
+          disabled={busy}
           items={items}
           localPeerId={localPeerId}
           onRemove={(item) => callCommand("remove_queue_item", { index: item.queueIndex, itemId: item.item_id })}
@@ -1175,7 +1175,47 @@ function QueueDrawer({ open, room, items, localPeerId, callCommand, onClose, onR
           displayName={displayName}
         />
       </aside>
+      {open && picker && <PartPicker video={picker}
+        onPick={number => enqueue(partInput(picker.bvid, number))}
+        onCancel={() => { setPicker(null); inputRef.current?.focus(); }} />}
     </>
+  );
+}
+
+function PartPicker({ video, onPick, onCancel }) {
+  const dialog = useRef(null);
+  const [query, setQuery] = useState("");
+  const parts = filterParts(video.parts, query);
+  useEffect(() => {
+    const element = dialog.current;
+    element.showModal();
+    return () => element.close();
+  }, []);
+  return (
+    <dialog ref={dialog} className="part-picker" aria-labelledby="part-title"
+      onCancel={event => { event.preventDefault(); onCancel(); }}>
+      <header>
+        <div>
+          <p className="overline">Bilibili · {video.parts.length} parts</p>
+          <h2 id="part-title">Choose a part to add</h2>
+        </div>
+        <IconButton label="Cancel part selection" onClick={onCancel}><X size={19} /></IconButton>
+      </header>
+      <p className="part-video-title">{video.title}</p>
+      {video.parts.length > 8 && <input type="search" placeholder="Find a part by title or number"
+        aria-label="Find a part" value={query} onChange={event => setQuery(event.target.value)} />}
+      <div className="part-options">
+        {parts.map(part => (
+          <button type="button" key={part.number} onClick={() => onPick(part.number)}>
+            <span>P{part.number}</span>
+            <strong>{part.title || `Part ${part.number}`}</strong>
+            <time>{formatMs(part.duration_ms)}</time>
+            <Plus size={16} aria-hidden="true" />
+          </button>
+        ))}
+        {!parts.length && <p role="status">No matching parts.</p>}
+      </div>
+    </dialog>
   );
 }
 
@@ -1185,7 +1225,7 @@ function trackSourceLabel(track) {
   return `${track.bvid} P${track.part || 1}`;
 }
 
-function QueueList({ items, localPeerId, onRemove, onRequestMove, displayName }) {
+function QueueList({ items, localPeerId, onRemove, onRequestMove, displayName, disabled }) {
   const [dragIndex, setDragIndex] = useState(null);
   const [overIndex, setOverIndex] = useState(null);
 
@@ -1207,6 +1247,7 @@ function QueueList({ items, localPeerId, onRemove, onRequestMove, displayName })
 
   function requestMove(fromIndex, toIndex) {
     if (
+      disabled ||
       fromIndex === null
       || toIndex === null
       || fromIndex === toIndex
@@ -1230,7 +1271,7 @@ function QueueList({ items, localPeerId, onRemove, onRequestMove, displayName })
   }
 
   return (
-    <div className="queue-list">
+    <div className="queue-list" inert={disabled}>
       {items.map((item, index) => (
         <article
           className={`queue-card${dragIndex === index ? " dragging" : ""}${overIndex === index && dragIndex !== index ? " drag-over" : ""}`}
@@ -1697,17 +1738,6 @@ function setConfigValue(setConfig, key, value) {
   setConfig((current) => ({ ...current, [key]: value }));
 }
 
-function setQueueValue(setState, key, value) {
-  setState((current) => ({ ...current, [key]: value }));
-}
-
-async function resolveBilibiliBvidFromClipboard() {
-  const text = await readClipboardText();
-  if (!text) return null;
-
-  return extractBilibiliBvid(text);
-}
-
 async function readClipboardText() {
   try {
     const text = await invoke("read_clipboard_text");
@@ -1725,21 +1755,11 @@ async function readClipboardText() {
   }
 }
 
-function extractBilibiliBvid(text) {
-  const match = String(text || "").match(/\b[Bb][Vv][0-9A-Za-z]{10}\b/);
-  return match ? `BV${match[0].slice(2)}` : null;
-}
-
 function lines(value) {
   return value
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(Boolean);
-}
-
-function numberOrNull(value) {
-  const parsed = Number(value);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }
 
 function formatMs(value) {
@@ -1889,12 +1909,28 @@ async function previewInvoke(command, args = {}) {
         }),
       });
       return;
-    case "enqueue_netease":
-    case "enqueue_bilibili": {
-      const item = previewSong(args, crypto.randomUUID());
+    case "enqueue_online": {
+      const roomQueue = previewQueueState;
+      await new Promise(resolve => window.setTimeout(resolve, 650));
+      if (roomQueue !== previewQueueState) throw new Error("The queue changed. Try again.");
+      const input = clipboardSong(args.input) || args.input.trim();
+      const bvid = input.match(/\bBV[0-9a-z]{10}\b/i)?.[0];
+      if (/^(?:https?:\/\/)?(?:b23\.tv|bili2233\.cn|163cn\.tv)\//i.test(input)) {
+        throw new Error("Open the desktop app to follow a short link.");
+      }
+      const song = /^\d+$/.test(input) || /music\.163\.com\/.*song/.test(input) ? input : null;
+      if (!bvid && !song) throw new Error("Enter a Bilibili or NetEase song link or ID.");
+      const part = input.match(/[?&]p=([^&#]*)/i)?.[1];
+      if (bvid && part === undefined) {
+        return { kind: "choose_part", bvid, title: "Bilibili preview",
+          parts: ["Opening", "Live session", "Encore"].map((title, index) =>
+            ({ number: index + 1, title, duration_ms: 188000 })) };
+      }
+      if (bvid && !/^[1-9]\d*$/.test(part)) throw new Error("Invalid part number.");
+      const item = previewSong({ bvid, part: Number(part), song }, crypto.randomUUID());
       previewQueueEdit([...previewQueueState.items, item]);
       previewLog("queue.added", "Added the selected song to the queue.");
-      return;
+      return { kind: "queued" };
     }
     case "show_queue":
       emitPreview("backend-event", { type: "queue", payload: previewQueueState });

@@ -117,6 +117,31 @@ impl PlaybackHealth {
         should_publish
     }
 
+    /// A fast decoder can fill its window and go idle inside one publish
+    /// interval. Send the last coalesced advance even if no more packets arrive.
+    pub(crate) fn take_pending_ready(
+        &mut self,
+        session_id: &str,
+        peer_id: &str,
+        now: Instant,
+    ) -> Option<u64> {
+        if self.session_id.as_deref() != Some(session_id) {
+            return None;
+        }
+        let latest = self.statuses.get(peer_id)?;
+        let sent = self.published_statuses.get_mut(peer_id)?;
+        let until = latest.buffered_until_ms?;
+        if latest.status != PlaybackBufferStatusKind::Ready
+            || until <= sent.buffered_until_ms?
+            || now.saturating_duration_since(sent.updated_at) < PUBLISH_MIN_INTERVAL
+        {
+            return None;
+        }
+        sent.buffered_until_ms = Some(until);
+        sent.updated_at = now;
+        Some(until)
+    }
+
     pub(crate) fn evaluate(
         &mut self,
         session_id: &str,
@@ -443,6 +468,92 @@ mod tests {
         view.status = PlaybackCacheStatus::Ready;
         view.buffered_from_ms = 30_000;
         assert!(!view.ready_through_track_end(true));
+    }
+
+    #[test]
+    fn fast_refill_reaches_leader_once_even_when_decoder_goes_idle() {
+        use PlaybackBufferStatusKind::Ready;
+        let now = Instant::now();
+        let mut sender = PlaybackHealth::new();
+        let mut leader = PlaybackHealth::new();
+        let members = peers(["local", "remote"]);
+        leader.mark_status("s", "local", Ready, Some(30_000), now);
+        for (until, millis) in [(12_000, 0), (18_000, 50), (30_000, 100)] {
+            let at = now + Duration::from_millis(millis);
+            if sender.mark_local_status_for_publish("s", "remote", Ready, Some(until), at, false) {
+                assert_eq!(until, 12_000);
+                leader.mark_status("s", "remote", Ready, Some(until), at);
+            }
+        }
+        let due = now + PUBLISH_MIN_INTERVAL;
+        assert_eq!(
+            sender.take_pending_ready("s", "remote", due - Duration::from_millis(1)),
+            None
+        );
+        assert_eq!(sender.take_pending_ready("other", "remote", due), None);
+        let until = sender.take_pending_ready("s", "remote", due);
+        assert_eq!(until, Some(30_000));
+        leader.mark_status("s", "remote", Ready, until, due);
+        assert_eq!(
+            sender.take_pending_ready("s", "remote", due + PUBLISH_MIN_INTERVAL),
+            None
+        );
+        for seconds in [6, 10, 18] {
+            assert_eq!(
+                leader.evaluate(
+                    "s",
+                    &members,
+                    seconds * 1000,
+                    120_000,
+                    now + Duration::from_secs(seconds)
+                ),
+                PlaybackHealthDecision::Stable {
+                    healthy: 2,
+                    threshold: 2
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn obsolete_ready_progress_is_never_flushed() {
+        use PlaybackBufferStatusKind::{Buffering, Failed, Ready};
+        let now = Instant::now();
+        for change in [Some(Buffering), Some(Failed), None] {
+            let mut sender = PlaybackHealth::new();
+            assert!(sender.mark_local_status_for_publish(
+                "s",
+                "local",
+                Ready,
+                Some(12_000),
+                now,
+                false
+            ));
+            assert!(!sender.mark_local_status_for_publish(
+                "s",
+                "local",
+                Ready,
+                Some(30_000),
+                now,
+                false
+            ));
+            if let Some(status) = change {
+                assert!(sender.mark_local_status_for_publish(
+                    "s",
+                    "local",
+                    status,
+                    Some(12_000),
+                    now,
+                    false
+                ));
+            } else {
+                sender.reset_session("next");
+            }
+            assert_eq!(
+                sender.take_pending_ready("s", "local", now + PUBLISH_MIN_INTERVAL),
+                None
+            );
+        }
     }
 
     #[test]

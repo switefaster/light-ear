@@ -1130,12 +1130,68 @@ h2 {
 
 .queue-add-form { padding: 10px 20px 15px; border-bottom: 1px solid var(--line); background: #f6f2e7; }
 .queue-source-row { margin-bottom: 7px; }
-.queue-source-row select { padding: 4px 6px; color: var(--ink); background: #fffdf6; border: 1px solid var(--line); border-radius: 4px; font: inherit; }
+.queue-source-row label { font-size: 13px; font-weight: 650; }
 .local-audio-button { display: inline-flex; align-items: center; gap: 5px; padding: 5px 0 5px 6px; background: transparent; color: var(--green-dark); cursor: pointer; font-size: 13px; font-weight: 650; }
 .local-audio-button:hover { text-decoration: underline; text-underline-offset: 3px; }
-.queue-add-row { display: grid; grid-template-columns: minmax(0, 1fr) 64px auto; gap: 6px; }
-.queue-add-row.netease { grid-template-columns: minmax(0, 1fr) auto; }
-.queue-add-row input { padding: 7px 9px; font: 13px var(--mono); }
+.queue-add-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+.queue-input { position: relative; }
+.queue-input input { display: block; height: 35px; padding: 0 10px; font-size: 14px; }
+.queue-input input[aria-invalid=true] { border-color: var(--red); }
+.queue-error { margin: 8px 0 0; color: var(--red); font-size: 13px; line-height: 1.4; }
+.queue-resolving {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  background: #edf4ea;
+  border: 1px solid #b4d0be;
+  border-radius: 6px;
+  color: var(--green-dark);
+  font-size: 14px;
+  cursor: progress;
+}
+.queue-waves { display: flex; align-items: center; gap: 3px; height: 20px; }
+.queue-waves i { width: 3px; height: 18px; border-radius: 3px; background: currentColor; }
+.queue-waves i:nth-child(2n) { animation-delay: -0.27s; }
+.queue-waves i:nth-child(3n) { animation-delay: -0.45s; }
+.queue-waves i:nth-child(5) { animation-delay: -0.12s; }
+@media (prefers-reduced-motion: no-preference) {
+  .queue-waves i { animation: resolving-wave 620ms ease-in-out infinite alternate; }
+}
+@keyframes resolving-wave { from { transform: scaleY(.24); } to { transform: scaleY(1); } }
+.part-picker {
+  width: min(510px, 92vw);
+  max-height: 78vh;
+  padding: 20px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  color: var(--ink);
+  background: var(--panel);
+  box-shadow: 0 22px 65px #0004;
+}
+.part-picker[open] { display: flex; flex-direction: column; gap: 12px; }
+.part-picker > :not(.part-options) { flex: none; }
+.part-picker::backdrop { background: rgba(17,20,15,.48); }
+.part-picker header { display: flex; justify-content: space-between; align-items: center; }
+.part-picker header .icon-button { background: transparent; color: var(--ink); box-shadow: none; }
+.part-picker h2 { margin: 4px 0 0; font-size: 22px; }
+.part-picker .overline { color: var(--green-dark); margin: 0; }
+.part-video-title { margin: 0; font-size: 15px; overflow-wrap: anywhere; color: var(--ink); line-height: 1.5; }
+.part-options { flex: 1 1 auto; min-height: 48px; overflow: auto; overscroll-behavior: contain; border-top: 1px solid var(--line); }
+.part-options button {
+  width: 100%; display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto;
+  align-items: center; gap: 12px; padding: 13px 8px; border-bottom: 1px solid var(--line);
+  background: transparent; color: var(--ink); cursor: pointer; text-align: left;
+}
+.part-options button:hover, .part-options button:focus-visible { background: #e5f1e7; }
+.part-options button:focus-visible { outline: 2px solid var(--green-dark); outline-offset: -2px; }
+.part-options span, .part-options time { font: 12px var(--mono); color: var(--muted); }
+.part-options span { color: var(--green-dark); min-width: 3ch; }
+.part-options strong { font-size: 14px; overflow-wrap: anywhere; }
+.part-options svg { color: var(--green-dark); }
+.part-options p { padding: 15px 0; color: var(--muted); text-align: center; }
 .queue-add-row .btn.primary { min-height: 35px; padding: 0 12px; background: var(--green-dark); box-shadow: none; }
 .audio-imports { display: grid; gap: 5px; max-height: 16vh; overflow: auto; margin-top: 8px; }
 .audio-import { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 0 8px; font: 11px var(--mono); }
