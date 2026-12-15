@@ -1189,25 +1189,40 @@ h2 {
   92%, 100% { transform: translateX(var(--travel)); }
 }
 
-.playback-notice {
+.activity-notice {
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 6px 0;
+  padding: 4px 0;
   color: #a13226;
   font-size: 13px;
   line-height: 1.5;
-  text-align: center;
   overflow-wrap: anywhere;
 }
-.playback-notice::before, .playback-notice::after {
+.activity-notice::before, .activity-notice::after {
   content: "";
-  flex: 1 0 24px;
+  flex: 1 0 18px;
   height: 1px;
   background: currentColor;
-  opacity: .4;
+  opacity: .28;
 }
-.playback-notice time { font: 11px var(--mono); margin-right: 6px; }
+.activity-notice > div {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 7px;
+}
+.activity-notice time { font: 11px var(--mono); }
+.activity-notice svg { flex: none; }
+.notice-add, .notice-remove { color: var(--green-dark); }
+.notice-join, .notice-leave { color: #111; font-weight: 700; }
+.notice-vote { color: #805800; }
+.notice-vote > div {
+  padding: 3px 9px;
+  border-radius: 6px;
+  background: #fff1b6;
+}
+.notice-vote svg { color: #976500; fill: #ffcf37; }
 .toast-stack {
   position: fixed;
   z-index: 100;

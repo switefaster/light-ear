@@ -194,6 +194,8 @@ pub struct VoteView {
     pub eligible_peers: usize,
     pub pending: usize,
     pub local_vote: Option<bool>,
+    #[serde(default)]
+    pub local_eligible: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

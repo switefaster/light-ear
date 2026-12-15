@@ -92,7 +92,11 @@ impl Event {
     }
     /// Only the live desktop notification may use the original display title.
     pub fn live_feedback(&self) -> Option<Self> {
-        if self.diagnostic || (self.level == Level::Info && self.code != "queue.added") {
+        let visible_info = matches!(
+            self.code.as_str(),
+            "queue.added" | "vote.passed" | "vote.rejected" | "vote.expired" | "vote.invalidated"
+        );
+        if self.diagnostic || (self.level == Level::Info && !visible_info) {
             return None;
         }
         let mut feedback = self.clone();
@@ -248,4 +252,31 @@ pub fn safe_label(value: &str) -> String {
         return "[private label]".into();
     }
     value.trim().chars().take(160).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vote_outcomes_reach_live_feedback_without_repeating_openings_or_ballots() {
+        for code in [
+            "vote.passed",
+            "vote.rejected",
+            "vote.expired",
+            "vote.invalidated",
+        ] {
+            assert!(Event::info(code, "Outcome").live_feedback().is_some());
+        }
+        assert!(
+            Event::info("vote.opened", "Opened")
+                .live_feedback()
+                .is_none()
+        );
+        assert!(
+            Event::detail("vote.ballot", "Ballot")
+                .live_feedback()
+                .is_none()
+        );
+    }
 }

@@ -395,6 +395,14 @@ Tauri emits this text only in live feedback. The diagnostic event keeps a
 filtered message and details. Its display override is skipped by serialization
 and discarded before the event enters the journal queue.
 
+The desktop merges up to 60 local activity notices into the current room's chat
+timeline. Queue edits use consecutive snapshots and item IDs, excluding tracks
+consumed by playback. Membership changes come from signed directory snapshots.
+An accepted vote opens one notice per proposal ID. The native desktop sends one
+system notification to each eligible listener who still needs to vote. Its text
+uses the action description only. Ballot updates stay in the voting dialog.
+These notices never enter shared history, unread counts or room messages.
+
 Clipboard-based queue auto-fill uses a Rust-side Tauri clipboard-manager command
 first, with WebView `navigator.clipboard` only as a fallback. The Rust command
 runs clipboard reads off the main thread so Linux clipboard providers cannot

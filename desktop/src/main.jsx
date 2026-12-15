@@ -11,6 +11,10 @@ import {
   FileAudio,
   Hash,
   ListMusic,
+  ListPlus,
+  ListMinus,
+  UserPlus,
+  UserMinus,
   Plus,
   Pause,
   Play,
@@ -27,6 +31,7 @@ import {
   X,
 } from "lucide-react";
 import "./styles.css";
+import { addNotice, roomActivity, updateMembership, updateNames, updateQueue, updateVote } from "./activity.js";
 import { deliveryLabel } from "./topology.js";
 import TopologyDialog from "./TopologyDialog.jsx";
 import StatusLog from "./StatusLog.jsx";
@@ -73,7 +78,7 @@ const initialRoom = {
   active: null,
   rooms: {},
   messages: [],
-  playbackNotices: [],
+  ...roomActivity(),
   toasts: [],
   statuses: [],
   playback: null,
@@ -192,7 +197,7 @@ function App() {
 
     listen("backend-event", ({ payload }) => {
       if (!mounted) return;
-      const event = payload.type === "log"
+      const event = ["log", "topology", "room_directory", "queue", "vote"].includes(payload.type)
         ? { ...payload, id: crypto.randomUUID(), at: Date.now() * 1000 }
         : payload;
       setRoom((current) => applyBackendEvent(current, event));
@@ -631,7 +636,7 @@ function RoomConsole({ room, setRoom, callCommand, onOpenSettings, onOpenPeers, 
             <span className="count-chip">{room.messages.length}</span>
           </div>
 
-          <MessageList messages={room.messages} notices={room.playbackNotices} />
+          <MessageList messages={room.messages} notices={room.notices} displayName={displayName} localPeerId={room.localPeerId} />
 
           <form className="composer" onSubmit={sendChat}>
             <textarea
@@ -1479,7 +1484,23 @@ function withNotices(messages, notices) {
   return timeline.concat(notices.slice(next));
 }
 
-function MessageList({ messages, notices }) {
+const noticeIcons = { playback: SkipForward, add: ListPlus, remove: ListMinus, vote: Vote, join: UserPlus, leave: UserMinus };
+
+function ActivityNotice({ record, displayName, localPeerId }) {
+  const Icon = noticeIcons[record.kind];
+  const actor = record.actor && (record.actor === localPeerId ? "You" : displayName(record.actor, record.name));
+  return (
+    <div className={`activity-notice notice-${record.kind}`} role={record.kind === "playback" ? "alert" : "status"}>
+      <div>
+        <time>{record.time}</time>
+        <Icon size={15} aria-hidden="true" />
+        <span>{actor && <><bdi>{actor}</bdi>{" "}</>}{record.text}</span>
+      </div>
+    </div>
+  );
+}
+
+function MessageList({ messages, notices, displayName, localPeerId }) {
   const viewportRef = useRef(null);
   const stickToBottomRef = useRef(true);
   const [showJump, setShowJump] = useState(false);
@@ -1525,9 +1546,7 @@ function MessageList({ messages, notices }) {
           <div className="empty-state">no messages</div>
         ) : (
           rendered.map((record) => record.system ? (
-            <div key={record.id} className="playback-notice" role="alert">
-              <span><time>{record.time}</time> {record.text}</span>
-            </div>
+            <ActivityNotice key={record.id} record={record} displayName={displayName} localPeerId={localPeerId} />
           ) : (
             <article className="message" key={record.id}>
               <header>
@@ -1596,13 +1615,14 @@ function showFeedback(current, { payload, id, at }) {
   const text = details?.cause ? `${message} ${details.cause}.` : message;
   if (playbackFailures.has(code) && current.active) {
     const key = `playback-${details?.session || details?.operation || id}`;
-    const notice = { id: key, sent_at: at, system: true, text };
-    const earlier = current.playbackNotices.filter(item => item.id !== key);
-    return { ...current, playbackNotices: [...earlier, notice].slice(-60) };
+    return addNotice(current, { id: key, sent_at: at, kind: "playback", text });
+  }
+  if (["vote.passed", "vote.rejected", "vote.expired", "vote.invalidated"].includes(code)) {
+    return addNotice(current, { id: `result-${details?.vote || id}`, sent_at: at, kind: "vote", text });
   }
   const success = code === "queue.added";
   if (success || code.startsWith("queue.") || code.endsWith("command_failed")
-      || ["vote.submit_failed", "vote.rejected", "playback.idle", "network.room_change_failed",
+      || ["vote.submit_failed", "playback.idle", "network.room_change_failed",
           "network.chat_no_route", "network.chat_congested", "output.selection_failed"].includes(code)
       || (level === "error" && code !== "playback.stream_failed")) {
     return { ...current, toasts: [...current.toasts, { id, text, success }].slice(-3) };
@@ -1613,7 +1633,7 @@ function showFeedback(current, { payload, id, at }) {
 function applyBackendEvent(current, event) {
   switch (event.type) {
     case "log": return showFeedback(current, event);
-    case "topology": return {...current, topology: event.payload};
+    case "topology": return updateMembership(current, event);
     case "audio_import": {
       const audioImports={...current.audioImports};
       if(event.payload.finished) delete audioImports[event.payload.id];
@@ -1626,7 +1646,7 @@ function applyBackendEvent(current, event) {
     case "room_directory": {
       const {active, rooms} = event.payload;
       if (active === current.active) return {...current, rooms};
-      return {...current, active, rooms, networkMetrics: null, audioImports:{}, mediaMetrics:null, messages: [], playbackNotices: [], toasts: [], peerNames: [], playback: null, playbackCache: null, playbackBuffer: null, queue: null, vote: null, peerCount: 0, hadPeers: false, peerDropAlert: false};
+      return {...current, active, rooms, networkMetrics: null, audioImports:{}, mediaMetrics:null, messages: [], ...roomActivity(event.at), toasts: [], peerNames: [], playback: null, playbackCache: null, playbackBuffer: null, queue: null, vote: null, peerCount: 0, hadPeers: false, peerDropAlert: false};
     }
     case "peer_count": {
       const peerCount = Math.max(0, Number(event.payload) || 0);
@@ -1655,15 +1675,15 @@ function applyBackendEvent(current, event) {
     case "playback_cache":
       return { ...current, playbackCache: event.payload };
     case "playback_buffer":
-      return { ...current, playbackBuffer: event.payload };
+      return { ...current, playbackBuffer: event.payload, reservedItem: event.payload?.queue_item_id ?? current.reservedItem };
     case "queue":
-      return { ...current, queue: event.payload };
+      return updateQueue(current, event);
     case "vote":
-      return { ...current, vote: event.payload };
+      return updateVote(current, event);
     case "peers":
       return { ...current, peers: event.payload ?? [] };
     case "peer_names":
-      return { ...current, peerNames: event.payload ?? [] };
+      return updateNames(current, event.payload ?? []);
     default:
       return current;
   }
@@ -1810,6 +1830,14 @@ function previewListen(event, handler) {
 }
 
 const previewRecords = [];
+let previewQueueState;
+
+function previewQueueEdit(items) {
+  previewQueueState = { ...previewQueueState, items,
+    version: previewQueueState.version + 1, updated_at_micros: Date.now() * 1000 };
+  emitPreview("backend-event", { type: "queue", payload: previewQueueState });
+}
+
 function previewLog(code, message, diagnostic = false) {
   const record = { sequence: previewRecords.length + 1, launch_id: "preview", at: new Date().toISOString(),
     category: code.split(".")[0], level: "info", code, message, diagnostic };
@@ -1845,7 +1873,8 @@ async function previewInvoke(command, args = {}) {
       previewLog("network.room_joined", `Joined room “${args.topic}”.`);
       emitPreview("backend-event", { type: "history", payload: previewMessages() });
       emitPreview("backend-event", { type: "playback", payload: previewPlayback() });
-      emitPreview("backend-event", { type: "queue", payload: previewQueue() });
+      previewQueueState = previewQueue();
+      emitPreview("backend-event", { type: "queue", payload: previewQueueState });
       emitPreview("backend-event", { type: "peers", payload: previewPeers() });
       emitPreview("backend-event", { type: "peer_names", payload: previewPeerNames() });
       return;
@@ -1861,12 +1890,14 @@ async function previewInvoke(command, args = {}) {
       });
       return;
     case "enqueue_netease":
-    case "enqueue_bilibili":
+    case "enqueue_bilibili": {
+      const item = previewSong(args, crypto.randomUUID());
+      previewQueueEdit([...previewQueueState.items, item]);
       previewLog("queue.added", "Added the selected song to the queue.");
-      emitPreview("backend-event", { type: "queue", payload: previewQueue(args) });
       return;
+    }
     case "show_queue":
-      emitPreview("backend-event", { type: "queue", payload: previewQueue() });
+      emitPreview("backend-event", { type: "queue", payload: previewQueueState });
       return;
     case "move_queue_item":
       emitPreview("backend-event", {
@@ -1919,8 +1950,10 @@ async function previewInvoke(command, args = {}) {
       });
       previewLog("playback.control", "resume accepted");
       return;
-    case "skip":
     case "remove_queue_item":
+      previewQueueEdit(previewQueueState.items.filter(item => item.item_id !== args.itemId));
+      return;
+    case "skip":
       previewLog("playback.control", `${command} accepted`);
       return;
     case "set_volume":
@@ -2062,14 +2095,19 @@ function previewPeers() {
   ];
 }
 
-function previewQueue(extra = {}) {
+function previewSong(extra, itemId) {
   const now = Date.now() * 1000;
   const extraBvid = extra.bvid || "BV1preview";
-  const added = previewQueueItem("preview-q-3", extra.bvid ? `Queued ${extraBvid}` : "Late train ambient", extraBvid, extra.part || 1, 188_000, "12D3KooW-local-preview", now);
+  const added = previewQueueItem(itemId, extra.bvid ? `Queued ${extraBvid}` : "Late train ambient", extraBvid, extra.part || 1, 188_000, "12D3KooW-local-preview", now);
   if (extra.song) {
     const songId = extra.song.match(/(?:^|[?&]id=|\/song\/)(\d+)/)?.[1] || "420664";
     Object.assign(added.track, { title: `Queued NetEase song ${songId}`, source_kind: "netease", track_id: `netease:${songId}`, bvid: "", part: 0 });
   }
+  return added;
+}
+
+function previewQueue() {
+  const now = Date.now() * 1000;
   return {
     version: 4,
     updated_at_micros: now,
@@ -2077,7 +2115,7 @@ function previewQueue(extra = {}) {
     items: [
       previewQueueItem("preview-q-1", "Night market sync test", "BV1A4411N7", 1, 214_000, "12D3KooW-alice", now - 420_000_000),
       previewQueueItem("preview-q-2", "Live house encore", "BV1xK4y1C7", 2, 268_000, "12D3KooW-bob", now - 260_000_000),
-      added,
+      previewSong({}, "preview-q-3"),
     ],
   };
 }

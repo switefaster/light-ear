@@ -671,6 +671,8 @@ impl MusicState {
                 eligible_peers,
                 pending: vote.pending_count(eligible_peers),
                 local_vote: vote.local_vote(local_peer_id),
+                local_eligible: vote.proposal.eligible_peers.is_empty()
+                    || vote.proposal.eligible_peers.contains(local_peer_id),
             }
         })
     }
@@ -1479,6 +1481,13 @@ mod tests {
         assert!(!state.cast_vote_for("vote-1", outsider.to_string(), true));
         assert!(state.resolve_vote(1, 1).is_none());
         let view = state.vote_view(8, 15, &bob.to_string()).unwrap();
+        assert!(view.local_eligible);
+        assert!(
+            !state
+                .vote_view(8, 15, &outsider.to_string())
+                .unwrap()
+                .local_eligible
+        );
         assert_eq!(
             (view.threshold, view.eligible_peers, view.pending),
             (2, 3, 2)

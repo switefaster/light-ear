@@ -84,6 +84,20 @@ should follow the seek, hold while paused, and clear when playback stops.
 Switch rooms and check that both indicators clear. Joining a room with
 existing chat history should leave the badge clear.
 
+## Room activity and vote notifications
+
+1. With A and B in a room, have C join, switch from relay to direct, then leave.
+   A and B should see one bold black join and one leave with C's name. Switching
+   paths should produce no notices.
+2. Add two songs and manually remove one. Check the green notices on both clients.
+   Let the remaining song start. Its automatic removal should be silent.
+3. On installed builds with system notifications enabled, minimize B and ask A
+   to open a pause vote. Check for one native alert on B and none on A. Additional
+   ballots should produce no further alerts. Confirm yellow proposal and result
+   notices in chat, and verify the vote still works with notifications disabled.
+4. Switch rooms and return. Confirm previous notices are gone, synchronized history
+   and queue items appear silently, and no unread chat badge was set by notices.
+
 ## Queue Rules
 
 1. Peer A enqueues a Bilibili track.

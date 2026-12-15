@@ -54,7 +54,8 @@ boundaries:
   concurrent starts and restart behavior. Both CI workflows run these tests.
 - `cargo check --manifest-path src-tauri\Cargo.toml`
 - `npm.cmd run build`
-- `node --test desktop/src/topology.test.js` for local traffic display and accounting.
+- `node --test desktop/src/activity.test.js desktop/src/topology.test.js` for room notices, local traffic display and accounting.
+- `cargo test --locked --manifest-path src-tauri/Cargo.toml` for native desktop checks including vote notification deduplication.
 - `cargo test --lib --locked two_one_mbps_circuits_sustain_full_quality_together` and `cargo test --lib --locked slow_listener_uses_signed_opus_without_restarting_the_room` exercise shaped routes and the signed fallback. Both desktop builds need CMake, a native compiler and the bundled Opus notices.
 - `cargo test --lib --locked three_relays_move_verified_pieces_off_a_congested_circuit` for automatic relay balancing with shaped loopback traffic.
 - Updater manifest generation: `node --test .github/scripts/updater-manifest.test.cjs`
@@ -313,7 +314,7 @@ Keep their real libp2p transports and run the full suite with both decoder confi
 - Peer display names are UI aliases learned from name claims and chat/history
   records. Queue requester and playback leader labels should use those aliases
   when available, but peer id remains the unique identity.
-- Live desktop feedback uses controlled Rust events before journal coalescing. Keep playback failure dividers local to the current room, outside shared chat records and synchronization.
+- Keep activity notices in `desktop/src/activity.js` local to the current room, outside shared history and unread chat counts. Use signed membership for departures and suppress automatic consumption of a reserved queue item. Native vote notifications in `src-tauri/src/vote_notifications.rs` are for eligible listeners with a pending ballot. Keep identifiers, display names and titles off the lock screen.
 - Use `Event::track_message` for live notices with song titles. Keep original
   display titles confined to live feedback and apply `safe_label` to journal
   messages and details. Never pass the live feedback copy to `DesktopLog`.

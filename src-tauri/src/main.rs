@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod taskbar;
+mod vote_notifications;
 
 use std::{
     fs,
@@ -196,12 +197,16 @@ async fn start_backend(
             let event_app = app.clone();
             let forward_events = tokio::task::spawn_local(async move {
                 let mut taskbar = taskbar::Taskbar::default();
+                let mut notifications = vote_notifications::VoteNotifications::default();
                 while let Some(event) = event_rx.recv().await {
                     if let FrontendEvent::Log(entry) = event {
                         record(&event_app, entry);
                         continue;
                     }
                     taskbar.observe(&window, &event);
+                    if let FrontendEvent::Vote(Some(vote)) = &event {
+                        notifications.observe(&event_app, vote);
+                    }
                     if !matches!(event, FrontendEvent::IncomingChat) {
                         let _ = event_app.emit("backend-event", event);
                     }
@@ -861,6 +866,7 @@ fn main() {
         .manage(taskbar::UnreadCount::default())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .on_window_event(|window, event| {
             if window.label() == "main" && matches!(event, WindowEvent::Focused(true)) {
