@@ -74,7 +74,12 @@ impl Event {
         self
     }
     pub fn label(mut self, key: &'static str, value: &str) -> Self {
-        self.details.insert(key.into(), safe_label(value).into());
+        let label = if key == "track" {
+            track_label(value)
+        } else {
+            safe_label(value)
+        };
+        self.details.insert(key.into(), label.into());
         self
     }
     pub(crate) fn track_message(
@@ -83,19 +88,16 @@ impl Event {
         title: &str,
         render: impl Fn(&str) -> String,
     ) -> Self {
-        let label = safe_label(title);
+        let label = track_label(title);
         let mut event = Self::new(code, render(&label), level, false);
         if label != title {
             event.live_message = Some(LiveMessage(render(title)));
         }
         event
     }
-    /// Only the live desktop notification may use the original display title.
+    /// Live feedback can use the full title even if the journal shortened it.
     pub fn live_feedback(&self) -> Option<Self> {
-        let visible_info = matches!(
-            self.code.as_str(),
-            "queue.added" | "vote.passed" | "vote.rejected" | "vote.expired" | "vote.invalidated"
-        );
+        let visible_info = matches!(self.code.as_str(), "queue.added" | "playback.skipped");
         if self.diagnostic || (self.level == Level::Info && !visible_info) {
             return None;
         }
@@ -223,8 +225,83 @@ pub fn short_ref(id: impl std::fmt::Display) -> String {
     format!("{:x}", digest)[..12].to_owned()
 }
 
-/// Room names and titles are the only free-form metadata retained. Discard the
-/// entire label if it resembles a path, address, credential or URL.
+fn contains_address_or_peer(value: &str) -> bool {
+    value
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word.len() >= 40 && (word.starts_with("12D3") || word.starts_with("Qm")))
+        || value
+            .split(|c: char| !c.is_ascii_digit() && c != '.')
+            .any(|s| s.trim_matches('.').parse::<std::net::Ipv4Addr>().is_ok())
+        || value
+            .split(|c: char| !c.is_ascii_hexdigit() && c != ':')
+            .any(|s| s.contains(':') && s.parse::<std::net::Ipv6Addr>().is_ok())
+}
+
+/// Song titles routinely contain punctuation such as AC/DC, #2 or A & B.
+/// Keep the readable title, stopping before private data that can span words.
+pub(crate) fn track_label(value: &str) -> String {
+    let title: String = value
+        .trim()
+        .chars()
+        .take(1024)
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let mut kept = String::new();
+    let mut parts = title.split_inclusive(char::is_whitespace).peekable();
+    while let Some(part) = parts.next() {
+        let word = part.trim().trim_start_matches(['(', '[', '{', '"', '\'']);
+        let lower = word.to_ascii_lowercase();
+        let path = word.contains('\\')
+            || word
+                .strip_prefix('/')
+                .is_some_and(|rest| rest.contains(['/', '.']))
+            || ["~/", "./", "../"]
+                .iter()
+                .any(|prefix| word.starts_with(prefix))
+            || word.as_bytes().get(1..3) == Some(b":/");
+        if path
+            || credential_prefix(&lower, parts.peek().map_or("", |s| s.trim()))
+            || lower.contains("://")
+            || lower.contains("www.")
+            || word
+                .split_once('@')
+                .is_some_and(|(name, host)| !name.is_empty() && host.contains('.'))
+            || contains_address_or_peer(word)
+        {
+            kept.push_str("[redacted]");
+            break;
+        }
+        kept.push_str(part);
+    }
+    kept
+}
+
+fn credential_prefix(word: &str, next: &str) -> bool {
+    use base64::prelude::{BASE64_STANDARD, Engine as _};
+    match word {
+        "bearer" => !next.is_empty(),
+        "basic" => BASE64_STANDARD
+            .decode(next)
+            .is_ok_and(|bytes| bytes.contains(&b':')),
+        _ => {
+            let keys = [
+                "authorization",
+                "password",
+                "token",
+                "access_token",
+                "secret",
+                "api_key",
+                "api-key",
+            ];
+            match word.split_once(['=', ':']) {
+                Some((key, _)) => keys.contains(&key),
+                None => keys.contains(&word) && next.starts_with(['=', ':']),
+            }
+        }
+    }
+}
+
+/// Non-track labels use the stricter filter for free-form metadata.
 pub fn safe_label(value: &str) -> String {
     let lower = value.to_lowercase();
     let sensitive = value
@@ -242,12 +319,7 @@ pub fn safe_label(value: &str) -> String {
         ]
         .iter()
         .any(|s| lower.contains(s))
-        || value
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|word| word.len() >= 40 && (word.starts_with("12D3") || word.starts_with("Qm")))
-        || value
-            .split(|c: char| !c.is_ascii_digit() && c != '.')
-            .any(|s| s.trim_matches('.').parse::<std::net::Ipv4Addr>().is_ok());
+        || contains_address_or_peer(value);
     if sensitive {
         return "[private label]".into();
     }
@@ -259,24 +331,65 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vote_outcomes_reach_live_feedback_without_repeating_openings_or_ballots() {
+    fn track_titles_keep_punctuation_without_relaxing_room_labels() {
+        for title in [
+            "AC/DC - Rock & Roll (Live @ Home) #1",
+            "歌手 A & B / 100%: Encore? #2",
+            "Basic Instinct /Encore",
+            "Secret Garden - Song = Music",
+            &"长".repeat(300),
+        ] {
+            assert_eq!(track_label(title), title);
+            let event = Event::detail("playback.streaming", "Opened").label("track", title);
+            assert_eq!(event.details["track"], title);
+        }
+        assert_eq!(safe_label("A & B / Live"), "[private label]");
+        assert_eq!(track_label("Live\nEncore"), "Live Encore");
+    }
+
+    #[test]
+    fn private_data_in_titles_stays_out_of_track_messages_and_details() {
+        for private in [
+            r"C:\Users\Private Name\music.mp3",
+            "/home/Private Name/music.mp3",
+            "https://example.org/song?token=private",
+            "Bearer PrivateToken",
+            "Basic dXNlcjpwYXNz",
+            "token = private",
+            "password=private",
+            "12D3KooWSensitivePeer012345678901234567890123456789",
+            "name@example.org",
+            "[2001:db8::1]:4444",
+            "192.0.2.142",
+        ] {
+            let title = format!("Live & Acoustic {private}");
+            let event = Event::queued(&title, "item", 1);
+            assert_eq!(event.details["track"], "Live & Acoustic [redacted]");
+            assert_eq!(
+                event.message,
+                "Added “Live & Acoustic [redacted]” at queue position 1."
+            );
+            assert!(event.live_feedback().unwrap().message.contains(&title));
+            assert!(!serde_json::to_string(&event).unwrap().contains(private));
+        }
+    }
+
+    #[test]
+    fn vote_activity_stays_in_the_journal_while_completed_skips_reach_chat() {
         for code in [
+            "vote.opened",
+            "vote.ballot",
             "vote.passed",
             "vote.rejected",
             "vote.expired",
             "vote.invalidated",
         ] {
-            assert!(Event::info(code, "Outcome").live_feedback().is_some());
+            assert!(Event::info(code, "Vote").live_feedback().is_none());
         }
         assert!(
-            Event::info("vote.opened", "Opened")
+            Event::info("playback.skipped", "Skipped")
                 .live_feedback()
-                .is_none()
-        );
-        assert!(
-            Event::detail("vote.ballot", "Ballot")
-                .live_feedback()
-                .is_none()
+                .is_some()
         );
     }
 }

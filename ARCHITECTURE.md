@@ -392,17 +392,23 @@ Settings. A cross-process file lock protects daily UTC JSONL segments up to 5 Mi
 Retention is 14 days and 50 MiB per device. Export reads the current launch from
 the native journal, including diagnostics, and uses the native save dialog.
 
-Queue confirmations and playback failure notices use the track's display title.
-Tauri emits this text only in live feedback. The diagnostic event keeps a
-filtered message and details. Its display override is skipped by serialization
-and discarded before the event enters the journal queue.
+Queue confirmations, completed skips and playback failures use the track's display title.
+Journal messages, structured track fields and exports preserve punctuation in
+song titles. `track_label` limits titles to 1,024 characters, replaces control
+characters with spaces and stops at recognized private data such as a file path
+or credential. The live notice can still use the full display title. Serialization
+omits that override and the journal discards it before queuing the event.
 
 The desktop merges up to 60 local activity notices into the current room's chat
-timeline. Queue edits use consecutive snapshots and item IDs, excluding tracks
+timeline. Song notices align left and membership changes stay centered. Long
+notices fit on one line with an ellipsis and show their full text on hover.
+Queue edits use consecutive snapshots and item IDs, excluding tracks
 consumed by playback. Membership changes come from signed directory snapshots.
-An accepted vote opens one notice per proposal ID. The native desktop sends one
-system notification to each eligible listener who still needs to vote. Its text
-uses the action description only. Ballot updates stay in the voting dialog.
+Vote proposals, ballots and results stay out of chat. When a skip takes effect,
+the backend captures the title before clearing playback and emits
+`playback.skipped`. The desktop shows one yellow text notice per skip.
+The native desktop sends one system notification to each eligible listener
+who still needs to vote. Its text uses the action description only.
 These notices never enter shared history, unread counts or room messages.
 
 The queue drawer submits one input through the asynchronous `enqueue_online`

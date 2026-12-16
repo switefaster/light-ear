@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { addNotice, roomActivity, updateMembership, updateNames, updateQueue, updateVote } from "./activity.js";
+import { addNotice, roomActivity, showFeedback, updateMembership, updateNames, updateQueue } from "./activity.js";
 
 const room = () => ({ ...roomActivity(100), active: "music", localPeerId: "me", messages: [] });
 const event = (payload, at = 200) => ({ payload, at, id: String(at) });
@@ -50,25 +50,30 @@ test("starting or skipping a reserved song is not a manual queue removal", () =>
   assert.deepEqual(state.notices.map(n => n.kind), ["add", "add"]);
 });
 
-test("a proposal produces one notice even if the modal closes or a ballot updates it", () => {
-  const vote = { vote_id: "v1", proposer: "sam", action_label: "skip current track" };
-  let state = updateVote(room(), event(vote));
-  state = updateVote(state, event({ ...vote, approvals: 2 }));
-  state = updateVote(state, event(null));
-  state = updateVote(state, event(vote));
-  assert.equal(state.notices.length, 1);
-  assert.equal(state.notices[0].text, "opened a vote to skip current track.");
-  assert.equal(state.notices[0].actor, "sam");
-  state = updateVote(state, event({ ...vote, vote_id: "v2" }));
+test("only completed skips reach chat, with the skipped title even after playback advances", () => {
+  let state = { ...room(), playback: { title: "Next song" }, toasts: [] };
+  const details = { vote: "v1" };
+  for (const code of ["vote.opened", "vote.ballot", "vote.passed", "vote.rejected", "vote.expired", "vote.invalidated"]) {
+    state = showFeedback(state, event({ code, message: "Vote", details }));
+  }
+  assert.deepEqual(state.notices, []);
+  const message = "The room skipped “A & B / Live: Encore?”.";
+  const skip = { code: "playback.skipped", message, details };
+  state = showFeedback(state, event(skip));
+  state = showFeedback(state, event(skip, 201));
+  assert.deepEqual(state.notices.map(n => [n.kind, n.text]), [["skip", message]]);
+  assert.deepEqual(state.messages, []);
+  assert.deepEqual(state.toasts, []);
+  state = showFeedback(state, event({ ...skip, details: { vote: "v2" } }, 210));
   assert.equal(state.notices.length, 2);
 });
 
 test("notices are bounded, local to the active room, and independent of history", () => {
   let state = room();
-  for (let id = 0; id < 80; id++) state = addNotice(state, { id, kind: "vote" });
+  for (let id = 0; id < 80; id++) state = addNotice(state, { id, kind: "skip" });
   assert.equal(state.notices.length, 60);
   assert.equal(state.notices[0].id, 20);
   assert.deepEqual(state.messages, []);
   state = { ...state, ...roomActivity(), active: null };
-  assert.deepEqual(updateVote(state, event({ vote_id: "other" })).notices, []);
+  assert.deepEqual(showFeedback(state, event({ code: "playback.skipped", message: "Skip" })).notices, []);
 });

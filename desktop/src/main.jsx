@@ -31,7 +31,7 @@ import {
   X,
 } from "lucide-react";
 import "./styles.css";
-import { addNotice, roomActivity, updateMembership, updateNames, updateQueue, updateVote } from "./activity.js";
+import { roomActivity, showFeedback, updateMembership, updateNames, updateQueue } from "./activity.js";
 import { deliveryLabel } from "./topology.js";
 import { clipboardSong, filterParts, partInput } from "./queueInput.js";
 import TopologyDialog from "./TopologyDialog.jsx";
@@ -1525,7 +1525,7 @@ function withNotices(messages, notices) {
   return timeline.concat(notices.slice(next));
 }
 
-const noticeIcons = { playback: SkipForward, add: ListPlus, remove: ListMinus, vote: Vote, join: UserPlus, leave: UserMinus };
+const noticeIcons = { playback: SkipForward, add: ListPlus, remove: ListMinus, skip: SkipForward, join: UserPlus, leave: UserMinus };
 
 function ActivityNotice({ record, displayName, localPeerId }) {
   const Icon = noticeIcons[record.kind];
@@ -1535,7 +1535,9 @@ function ActivityNotice({ record, displayName, localPeerId }) {
       <div>
         <time>{record.time}</time>
         <Icon size={15} aria-hidden="true" />
-        <span>{actor && <><bdi>{actor}</bdi>{" "}</>}{record.text}</span>
+        <span title={actor ? `${actor} ${record.text}` : record.text}>
+          {actor && <><bdi>{actor}</bdi>{" "}</>}{record.text}
+        </span>
       </div>
     </div>
   );
@@ -1646,31 +1648,6 @@ function StatusFeed({ statuses, compact = false, maxLines = 1, onOpenLog }) {
   return <div className={className}>{children}</div>;
 }
 
-const playbackFailures = new Set([
-  "playback.prepare_abandoned", "playback.remote_cancel", "playback.leader_expired",
-  "playback.listener_failed", "playback.leader_failed", "playback.sync_failed",
-]);
-
-function showFeedback(current, { payload, id, at }) {
-  const { code, message, details, level } = payload;
-  const text = details?.cause ? `${message} ${details.cause}.` : message;
-  if (playbackFailures.has(code) && current.active) {
-    const key = `playback-${details?.session || details?.operation || id}`;
-    return addNotice(current, { id: key, sent_at: at, kind: "playback", text });
-  }
-  if (["vote.passed", "vote.rejected", "vote.expired", "vote.invalidated"].includes(code)) {
-    return addNotice(current, { id: `result-${details?.vote || id}`, sent_at: at, kind: "vote", text });
-  }
-  const success = code === "queue.added";
-  if (success || code.startsWith("queue.") || code.endsWith("command_failed")
-      || ["vote.submit_failed", "playback.idle", "network.room_change_failed",
-          "network.chat_no_route", "network.chat_congested", "output.selection_failed"].includes(code)
-      || (level === "error" && code !== "playback.stream_failed")) {
-    return { ...current, toasts: [...current.toasts, { id, text, success }].slice(-3) };
-  }
-  return current;
-}
-
 function applyBackendEvent(current, event) {
   switch (event.type) {
     case "log": return showFeedback(current, event);
@@ -1720,7 +1697,7 @@ function applyBackendEvent(current, event) {
     case "queue":
       return updateQueue(current, event);
     case "vote":
-      return updateVote(current, event);
+      return { ...current, vote: event.payload };
     case "peers":
       return { ...current, peers: event.payload ?? [] };
     case "peer_names":
@@ -1862,7 +1839,7 @@ function previewLog(code, message, diagnostic = false) {
   const record = { sequence: previewRecords.length + 1, launch_id: "preview", at: new Date().toISOString(),
     category: code.split(".")[0], level: "info", code, message, diagnostic };
   previewRecords.push(record);
-  if (code === "queue.added") emitPreview("backend-event", { type: "log", payload: record });
+  if (code === "queue.added" || code === "playback.skipped") emitPreview("backend-event", { type: "log", payload: record });
   emitPreview("desktop-log", record);
 }
 
@@ -1990,7 +1967,7 @@ async function previewInvoke(command, args = {}) {
       previewQueueEdit(previewQueueState.items.filter(item => item.item_id !== args.itemId));
       return;
     case "skip":
-      previewLog("playback.control", `${command} accepted`);
+      previewLog("playback.skipped", `The room skipped “${previewPlayback().title}”.`);
       return;
     case "set_volume":
       return;

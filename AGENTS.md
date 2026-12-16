@@ -326,9 +326,14 @@ Keep their real libp2p transports and run the full suite with both decoder confi
   records. Queue requester and playback leader labels should use those aliases
   when available, but peer id remains the unique identity.
 - Keep activity notices in `desktop/src/activity.js` local to the current room, outside shared history and unread chat counts. Use signed membership for departures and suppress automatic consumption of a reserved queue item. Native vote notifications in `src-tauri/src/vote_notifications.rs` are for eligible listeners with a pending ballot. Keep identifiers, display names and titles off the lock screen.
-- Use `Event::track_message` for live notices with song titles. Keep original
-  display titles confined to live feedback and apply `safe_label` to journal
-  messages and details. Never pass the live feedback copy to `DesktopLog`.
+- Keep vote proposals and results out of chat. Only an applied skip adds a
+  yellow text notice. Capture the title before playback changes to idle.
+- Keep song notices left aligned and membership changes centered. Show each
+  on one line with an ellipsis and the full text available on hover.
+- Use `Event::track_message` for live notices with song titles. Journal
+  messages and `track` fields use `track_label` to preserve title punctuation.
+  Keep `safe_label` for room names and other labels. Never pass the live
+  feedback copy to `DesktopLog`.
 - Desktop events originate in Rust as `diagnostics::Event`. Log controlled messages,
   safe room and track labels, numeric diagnostics and short correlation references.
   Keep raw errors, paths, addresses, credentials, chat and room protocol payloads out

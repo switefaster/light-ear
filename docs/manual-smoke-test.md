@@ -93,9 +93,16 @@ existing chat history should leave the badge clear.
    Let the remaining song start. Its automatic removal should be silent.
 3. On installed builds with system notifications enabled, minimize B and ask A
    to open a pause vote. Check for one native alert on B and none on A. Additional
-   ballots should produce no further alerts. Confirm yellow proposal and result
-   notices in chat, and verify the vote still works with notifications disabled.
-4. Switch rooms and return. Confirm previous notices are gone, synchronized history
+   ballots should produce no further alerts. Confirm proposals and vote results
+   stay out of chat and voting still works with notifications disabled.
+4. Reject a skip and confirm chat stays quiet. Then approve a skip. Both peers
+   should see one yellow text notice with the skipped song's title and no
+   colored background, even if the next track starts immediately. Check that
+   the system notification omits the title.
+5. Narrow the chat and try a long song title and display name. Check that song
+   notices align left, join and leave notices stay centered and all notices fit
+   on one line. Hover over truncated text to read the complete notice.
+6. Switch rooms and return. Confirm previous notices are gone, synchronized history
    and queue items appear silently, and no unread chat badge was set by notices.
 
 ## Online song entry
@@ -276,6 +283,7 @@ Run `cargo test --lib --locked three_relays_move_verified_pieces_off_a_congested
 - Peer overview opens from `N peers` and shows direct/relay diagnostics.
 - In Settings, search the status log and combine the severity and category filters. Toggle **Show diagnostics**. Scroll up and confirm incoming events preserve your place. Open the queue and adjust volume without adding entries.
 - Use **Open log folder** before exporting. Check that this launch already has JSONL records. Restart and verify the launch ID changes. **Export this launch** should include diagnostic records hidden by the current filter and only the selected launch.
+- Queue a track with punctuation such as `A & B / Live: Encore? #2`. Verify the title is searchable in Settings and preserved in the exported messages and track fields. Local import paths and provider URLs should stay private.
 - With two speaker outputs connected, compare their labels in **Settings → Audio output** with the system sound settings. Check that the two outputs are distinguishable and the system-default option names the correct one.
 - Before connecting, select each output and choose **Test sound**. Listen for two rising notes on that device only. Repeat while a room track is paused and while it is playing. Check that the music keeps its volume and playback state, other listeners hear no test sound, and refreshing after unplugging the saved device disables the test.
 - Switch the playback device during a track. Verify local position and volume are preserved, other listeners continue, and the choice survives restarting the client. Disconnect the chosen device and verify the system default takes over.

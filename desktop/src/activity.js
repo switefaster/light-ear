@@ -71,14 +71,27 @@ export function updateQueue(room, event) {
   });
 }
 
-export function updateVote(room, event) {
-  const vote = event.payload;
-  const result = { ...room, vote };
-  if (!vote || room.vote?.vote_id === vote.vote_id) return result;
-  const id = `vote-${vote.vote_id}`;
-  if (room.notices.some(item => item.id === id)) return result;
-  return addNotice(result, {
-    id, sent_at: event.at, kind: "vote", actor: vote.proposer,
-    name: room.memberNames.get(vote.proposer), text: `opened a vote to ${vote.action_label}.`,
-  });
+const playbackFailures = new Set([
+  "playback.prepare_abandoned", "playback.remote_cancel", "playback.leader_expired",
+  "playback.listener_failed", "playback.leader_failed", "playback.sync_failed",
+]);
+
+export function showFeedback(current, { payload, id, at }) {
+  const { code, message, details, level } = payload;
+  const text = details?.cause ? `${message} ${details.cause}.` : message;
+  if (playbackFailures.has(code) && current.active) {
+    const key = `playback-${details?.session || details?.operation || id}`;
+    return addNotice(current, { id: key, sent_at: at, kind: "playback", text });
+  }
+  if (code === "playback.skipped") {
+    return addNotice(current, { id: `skip-${details?.vote || id}`, sent_at: at, kind: "skip", text });
+  }
+  const success = code === "queue.added";
+  if (success || code.startsWith("queue.") || code.endsWith("command_failed")
+      || ["vote.submit_failed", "playback.idle", "network.room_change_failed",
+          "network.chat_no_route", "network.chat_congested", "output.selection_failed"].includes(code)
+      || (level === "error" && code !== "playback.stream_failed")) {
+    return { ...current, toasts: [...current.toasts, { id, text, success }].slice(-3) };
+  }
+  return current;
 }

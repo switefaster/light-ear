@@ -6,7 +6,7 @@ mod overlay;
 #[path = "queue_lookup.rs"]
 mod queue_lookup;
 use crate::core::format_duration_ms as display_position;
-use crate::diagnostics::{Event, Level, safe_label};
+use crate::diagnostics::{Event, Level, safe_label, track_label};
 use crate::directory;
 use overlay::Network;
 use queue_lookup::{OnlineLookup, PendingTrack};
@@ -1402,7 +1402,7 @@ async fn run_network_with_output(
                                 &ui,
                                 Event::info(
                                     "queue.removed",
-                                    format!("Removed “{}” from the queue.",safe_label(&title)))
+                                    format!("Removed “{}” from the queue.",track_label(&title)))
                                     .field("position",index),
                             ).await;
                         }
@@ -6332,7 +6332,7 @@ fn prepare_wait(op: &BufferOperation) -> Event {
         .filter(|s| s.status == PlaybackBufferStatusKind::Ready)
         .count();
     let position = op.state.position_ms;
-    let title = safe_label(playback_state_title(&op.state));
+    let title = track_label(playback_state_title(&op.state));
     Event::info(
         "playback.waiting",
         format!("{} at {} is waiting for audio for “{title}”. {ready} of {count} listeners ready, {threshold} required.",buffer_action(&op.kind),display_position(position)))
@@ -7456,18 +7456,26 @@ async fn execute_vote_action(
             .await?;
         }
         VoteAction::Skip => {
+            // Stopping playback replaces the track with an idle state.
+            let Some(track) = music
+                .playback_state()
+                .and_then(|state| state.track.as_ref())
+            else {
+                return Ok(());
+            };
+            let skipped =
+                Event::track_message("playback.skipped", Level::Info, &track.title, |title| {
+                    format!("The room skipped “{title}”.")
+                })
+                .reference("vote", &proposal.vote_id);
             if let Some(player) = audio_player.as_mut() {
                 player.stop();
             }
             let state =
                 music.stop_current_playback_for_vote(actor_peer_id, proposal.created_at_micros);
+            send_status(ui, skipped).await;
             publish_playback_state_if_local_source(swarm, topic, targets, &state, local_peer_id)?;
             send_playback_view(ui, &state).await;
-            send_status(
-                ui,
-                Event::info("playback.skipped", "The room skipped the current track."),
-            )
-            .await;
             if proposal.proposer == local_peer_id.to_string() {
                 start_next_if_idle(
                     music,
@@ -7541,7 +7549,7 @@ async fn execute_vote_action(
                             "queue.removed",
                             format!(
                                 "Removed “{}” from the queue.",
-                                safe_label(&item.track.title)
+                                track_label(&item.track.title)
                             ),
                         ),
                     )
@@ -8550,7 +8558,7 @@ mod tests {
     }
 
     #[test]
-    fn live_playback_failures_keep_song_punctuation_and_filter_raw_errors() {
+    fn playback_failures_keep_song_punctuation_and_filter_raw_errors() {
         let mut state = playback_state(peer_id(), true, 0, 0, 60_000);
         let title = "A & B: Live / 2026";
         state.track.as_mut().unwrap().title = title.into();
@@ -8567,8 +8575,10 @@ mod tests {
                     .unwrap()
                     .contains("cdn.example")
             );
-            assert!(event.message.contains("[private label]"));
-            assert!(!serde_json::to_string(&event).unwrap().contains(title));
+            assert_eq!(event.message, feedback.message);
+            let serialized = serde_json::to_string(&event).unwrap();
+            assert!(serialized.contains(title));
+            assert!(!serialized.contains("cdn.example"));
         }
     }
 
@@ -10821,6 +10831,66 @@ mod tests {
                 matches!(e,UiEvent::Queue(q) if q.items.is_empty()).then_some(())
             })
             .await;
+        owner.abort();
+        guest.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn completed_skip_names_the_song_in_chat_and_logs_but_not_in_notifications() {
+        let room = "skip-notice";
+        let (mut owner, _, address) = listen_test_peer("owner", room, vec![]).await;
+        let (mut guest, _, _) = listen_test_peer("guest", room, vec![address]).await;
+        let timeout = Duration::from_secs(15);
+        owner
+            .recv_matching(timeout, |e| {
+                matches!(e, UiEvent::RoomDirectory { rooms, .. } if rooms.get(room) == Some(&2))
+                    .then_some(())
+            })
+            .await;
+        let title = "A & B / Live: Encore?";
+        let mut song = track("playing", 180_000);
+        song.title = title.into();
+        owner
+            .commands
+            .send(NetworkCommand::EnqueueTestTrack(song))
+            .await
+            .unwrap();
+        guest
+            .recv_matching(timeout, |e| {
+                matches!(e, UiEvent::Playback(Some(view)) if view.title == title).then_some(())
+            })
+            .await;
+        guest.commands.send(NetworkCommand::Skip).await.unwrap();
+        let vote = owner
+            .recv_matching(timeout, |e| match e {
+                UiEvent::Vote(Some(v)) => Some(v),
+                _ => None,
+            })
+            .await;
+        assert!(vote.local_eligible && vote.local_vote.is_none());
+        assert!(!vote.action_label.contains(title));
+        owner
+            .commands
+            .send(NetworkCommand::Vote(true))
+            .await
+            .unwrap();
+        for peer in [&mut owner, &mut guest] {
+            let skipped = peer
+                .recv_matching(timeout, |e| match e {
+                    UiEvent::Log(event) if event.code == "playback.skipped" => Some(event),
+                    _ => None,
+                })
+                .await;
+            assert_eq!(
+                skipped.live_feedback().unwrap().message,
+                format!("The room skipped “{title}”.")
+            );
+            assert_eq!(
+                skipped.details["vote"],
+                crate::diagnostics::short_ref(&vote.vote_id)
+            );
+            assert!(serde_json::to_string(&skipped).unwrap().contains(title));
+        }
         owner.abort();
         guest.abort();
     }

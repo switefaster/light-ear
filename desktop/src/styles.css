@@ -1249,13 +1249,13 @@ h2 {
   display: flex;
   align-items: center;
   gap: 12px;
+  min-width: 0;
   padding: 4px 0;
   color: #a13226;
   font-size: 13px;
   line-height: 1.5;
-  overflow-wrap: anywhere;
 }
-.activity-notice::before, .activity-notice::after {
+.notice-join::before, .notice-leave::before, .activity-notice::after {
   content: "";
   flex: 1 0 18px;
   height: 1px;
@@ -1268,17 +1268,17 @@ h2 {
   min-width: 0;
   gap: 7px;
 }
-.activity-notice time { font: 11px var(--mono); }
+.activity-notice time { flex: none; font: 11px var(--mono); }
 .activity-notice svg { flex: none; }
+.activity-notice span {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
 .notice-add, .notice-remove { color: var(--green-dark); }
 .notice-join, .notice-leave { color: #111; font-weight: 700; }
-.notice-vote { color: #805800; }
-.notice-vote > div {
-  padding: 3px 9px;
-  border-radius: 6px;
-  background: #fff1b6;
-}
-.notice-vote svg { color: #976500; fill: #ffcf37; }
+.notice-skip { color: #876e00; }
 .toast-stack {
   position: fixed;
   z-index: 100;

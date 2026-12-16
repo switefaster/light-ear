@@ -125,7 +125,7 @@ fn restart_repairs_a_partial_line_and_reports_the_loss() {
 }
 
 #[test]
-fn queue_popup_keeps_the_title_while_the_journal_only_receives_safe_labels() {
+fn queue_title_punctuation_survives_popup_journal_and_export() {
     let title = "歌手 A & B / 100%: Encore? #2";
     let event = Event::queued(title, "queue-item", 3);
     let feedback = event.live_feedback().unwrap();
@@ -135,9 +135,7 @@ fn queue_popup_keeps_the_title_while_the_journal_only_receives_safe_labels() {
         popup["payload"]["message"],
         format!("Added “{title}” at queue position 3.")
     );
-    assert_eq!(popup["payload"]["details"]["track"], "[private label]");
-    assert!(!format!("{event:?}").contains(title));
-    assert!(!serde_json::to_string(&event).unwrap().contains(title));
+    assert_eq!(popup["payload"]["details"]["track"], title);
     assert!(
         Event::info("playback.waiting", "Waiting")
             .live_feedback()
@@ -160,8 +158,9 @@ fn queue_popup_keeps_the_title_while_the_journal_only_receives_safe_labels() {
         .event;
     assert_eq!(
         queued.message,
-        "Added “[private label]” at queue position 3."
+        format!("Added “{title}” at queue position 3.")
     );
+    assert_eq!(queued.details["track"], title);
     assert_eq!(queued.live_feedback().unwrap().message, queued.message);
     let path = temp.path().join("report.jsonl");
     log.export(path.clone()).unwrap();
@@ -170,7 +169,7 @@ fn queue_popup_keeps_the_title_while_the_journal_only_receives_safe_labels() {
     for file in [&archive.segments().unwrap()[0].2, &path] {
         let text = fs::read_to_string(file).unwrap();
         assert!(text.contains(&queued.message));
-        assert!(!text.contains(title));
+        assert!(!text.contains("[private label]"));
     }
 }
 
