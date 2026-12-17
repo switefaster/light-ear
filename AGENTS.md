@@ -207,7 +207,13 @@ Keep their real libp2p transports and run the full suite with both decoder confi
   Cap both the low watermark and the extra margin for stale reports at track
   end. Publish final ready coverage once even if the last progress update was
   recent. Keep the UI cache range sample-accurate.
-  Order health reports by sender and session across both trees. Sequence zero
+- Trim PCM in whole seconds to avoid cumulative frame rounding. Once a playing
+  stream has drained, let the room clock finish a missing tail of at most
+  1,500 ms without seeking past EOF. Keep readiness and health independent of
+  this grace. Preserve the pre-restart window in `media.decoder_rebased` and
+  correlate playback events by short session, operation and track references.
+  Use controlled failure stages and cause labels. Keep raw decoder errors local.
+- Order health reports by sender and session across both trees. Sequence zero
   is the legacy format. Only the current leader can request fresh coverage
   during the grace period. Keep retries and replies rate-limited and preserve
   the original pause deadline.

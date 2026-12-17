@@ -45,7 +45,9 @@ const STREAM_BUFFER_TARGET_MS: u64 = media_cache::HIGH_WATERMARK_MS * 2;
 // finish. Keep the same headroom for the HTTP cache and decoded audio.
 const STREAM_BUFFER_RESUME_MS: u64 = STREAM_BUFFER_TARGET_MS - 3_000;
 const STREAM_PCM_RETAIN_BEHIND_MS: u64 = media_cache::LOW_WATERMARK_MS;
-const STREAM_PCM_TRIM_GRANULARITY_MS: u64 = 1_000;
+// Only for clock correction after the output consumed a completed stream.
+// Allow one second of coarse metadata plus a small audio/video tail difference.
+const DRAINED_TAIL_GRACE_MS: u64 = 1_500;
 const STREAM_BYTE_RETAIN_BEHIND_BYTES: u64 = media_cache::STREAM_CHUNK_BYTES * 4;
 const STREAM_MAX_PENDING_OFFSETS: usize = 6;
 const LOCAL_PIECES_IN_FLIGHT: usize = 4;
@@ -118,6 +120,7 @@ struct StreamingPcmSource {
     volume: Arc<AtomicU32>,
     position_ms: Arc<AtomicU64>,
     event_tx: mpsc::UnboundedSender<AudioPlayerEvent>,
+    operation_id: Option<String>,
     session_id: String,
     track_id: String,
     duration_ms: u64,
@@ -272,6 +275,7 @@ pub enum AudioPlayerEvent {
         session_id: String,
         track_id: String,
         title: String,
+        stage: &'static str,
         error: String,
     },
     DownloadStatus {
@@ -288,6 +292,7 @@ pub enum AudioPlayerEvent {
         current: Option<String>,
     },
     Ended {
+        operation_id: Option<String>,
         session_id: String,
         track_id: String,
     },
@@ -386,6 +391,21 @@ impl AudioPlayer {
 
     pub(crate) fn decoder_operation(&self) -> Option<&str> {
         self.streaming.as_ref()?.decoder_operation.as_deref()
+    }
+
+    pub(crate) fn describe_stream(
+        &self,
+        event: crate::diagnostics::Event,
+    ) -> crate::diagnostics::Event {
+        let Some(session) = &self.streaming else {
+            return event;
+        };
+        let event = session.describe_window(event, session.position_ms.load(Ordering::Relaxed));
+        if let Some(op) = session.decoder_operation.as_deref() {
+            event.reference("decoder_operation", op)
+        } else {
+            event
+        }
     }
 
     pub fn current_session_id(&self) -> Option<&str> {
@@ -713,6 +733,7 @@ impl AudioPlayer {
         let download_position = Arc::clone(&position);
         tokio::spawn(async move {
             let peer_input = fallback.zip(pieces.clone());
+            let mut stage = "resolve";
             let result = async {
                 let playable = match warmed_media {
                     Some(playable) => playable,
@@ -721,6 +742,7 @@ impl AudioPlayer {
                 if download_bytes.is_canceled() {
                     return Ok(());
                 }
+                stage = "download";
                 if let Some(d) = playable.local_audio {
                     return download_local_bytes(
                         pieces.ok_or_else(|| anyhow!("no room media service"))?,
@@ -770,6 +792,7 @@ impl AudioPlayer {
                     session_id: download_session_id.clone(),
                     track_id: download_track.track_id.clone(),
                     title: download_track.title.clone(),
+                    stage,
                     error: message.clone(),
                 });
             }
@@ -823,6 +846,22 @@ impl AudioPlayer {
                     .unwrap_or(position_ms),
             );
             let streaming = self.streaming.as_mut().unwrap();
+            // After the last sample the local clock stops. Seeking into a short
+            // metadata-only tail can fail and make the leader skip a good track.
+            // Leave the room clock in charge of the transition at duration_ms.
+            if self.playing
+                && position_ms.saturating_add(DRAINED_TAIL_GRACE_MS) >= streaming.duration_ms
+                && streaming.pcm.is_complete()
+            {
+                let (start, end) = stream_pcm_cache_window(&streaming.pcm, streaming.duration_ms);
+                if end > start
+                    && streaming.duration_ms - end <= DRAINED_TAIL_GRACE_MS
+                    && streaming.position_ms.load(Ordering::Relaxed) >= end
+                    && position_ms >= end
+                {
+                    return self.set_playing(playing, now_micros);
+                }
+            }
             let previous_target = streaming.position_ms.swap(position_ms, Ordering::Relaxed);
             let ready =
                 stream_pcm_ready_for_position(&streaming.pcm, position_ms, streaming.duration_ms);
@@ -867,16 +906,27 @@ impl AudioPlayer {
                             > streaming.pcm.buffered_until_ms().min(streaming.duration_ms))
                 {
                     let op = streaming.decoder_operation.clone();
+                    let reason = if position_ms < streaming.pcm.base_position_ms() {
+                        "before_window"
+                    } else if streaming.pcm.is_complete() {
+                        "past_eof"
+                    } else {
+                        "past_window"
+                    };
+                    let event = crate::diagnostics::Event::detail(
+                        "media.decoder_rebased",
+                        "Repositioned a stalled or displaced decoder.",
+                    )
+                    .field("reason", reason)
+                    .field("position_ms", position_ms)
+                    .field("drift_ms", previous_target.abs_diff(position_ms))
+                    .field("was_playing", self.playing);
                     send_download_event(
                         &self.event_tx,
                         op.as_deref(),
                         &streaming.session_id,
                         &streaming.track_id,
-                        crate::diagnostics::Event::detail(
-                            "media.decoder_rebased",
-                            "Repositioned a stalled or displaced decoder.",
-                        )
-                        .field("position_ms", position_ms),
+                        streaming.describe_window(event, previous_target),
                     );
                     streaming.restart_decoder(
                         op,
@@ -1080,6 +1130,7 @@ impl AudioPlayer {
             Arc::clone(&self.volume),
             Arc::clone(&streaming.position_ms),
             self.event_tx.clone(),
+            streaming.decoder_operation.clone(),
             streaming.session_id.clone(),
             streaming.track_id.clone(),
             streaming.duration_ms,
@@ -1807,6 +1858,7 @@ impl StreamingPcmSource {
         volume: Arc<AtomicU32>,
         position: Arc<AtomicU64>,
         event_tx: mpsc::UnboundedSender<AudioPlayerEvent>,
+        operation_id: Option<String>,
         session_id: String,
         track_id: String,
         duration_ms: u64,
@@ -1829,6 +1881,7 @@ impl StreamingPcmSource {
             volume,
             position_ms: position,
             event_tx,
+            operation_id,
             session_id,
             track_id,
             duration_ms,
@@ -1882,6 +1935,7 @@ impl Iterator for StreamingPcmSource {
                 }
                 PcmSample::Finished => {
                     let _ = self.event_tx.send(AudioPlayerEvent::Ended {
+                        operation_id: self.operation_id.clone(),
                         session_id: self.session_id.clone(),
                         track_id: self.track_id.clone(),
                     });
@@ -1889,10 +1943,11 @@ impl Iterator for StreamingPcmSource {
                 }
                 PcmSample::Failed(error) => {
                     let _ = self.event_tx.send(AudioPlayerEvent::Failed {
-                        operation_id: None,
+                        operation_id: self.operation_id.clone(),
                         session_id: self.session_id.clone(),
                         track_id: self.track_id.clone(),
                         title: self.track_id.clone(),
+                        stage: "pcm_read",
                         error,
                     });
                     return None;
@@ -2599,28 +2654,19 @@ impl SharedPcm {
             return;
         }
 
-        let elapsed_ms = retain_from_ms.saturating_sub(state.base_position_ms);
-        if elapsed_ms < STREAM_PCM_TRIM_GRANULARITY_MS {
-            return;
-        }
-        let frames_to_drop = (elapsed_ms as u128)
-            .saturating_mul(sample_rate.get() as u128)
-            .saturating_div(1000);
-        let available_frames = (state.samples.len() / channels.get() as usize) as u128;
-        let frames_to_drop = frames_to_drop.min(available_frames);
-        if frames_to_drop == 0 {
+        // Trim whole seconds. Rounding ms to frames and back on every trim
+        // loses up to 1 ms per window at 44.1 kHz, moving EOF progressively earlier.
+        let samples_per_second = u64::from(sample_rate.get()) * u64::from(channels.get());
+        let seconds = ((retain_from_ms - state.base_position_ms) / 1000)
+            .min(state.samples.len() as u64 / samples_per_second);
+        if seconds == 0 {
             return;
         }
 
-        let samples_to_drop = frames_to_drop
-            .saturating_mul(channels.get() as u128)
-            .min(state.samples.len() as u128) as usize;
+        let samples_to_drop = (seconds * samples_per_second) as usize;
         state.samples.drain(0..samples_to_drop);
         state.dropped_samples = state.dropped_samples.saturating_add(samples_to_drop as u64);
-        let advanced_ms = frames_to_drop
-            .saturating_mul(1000)
-            .saturating_div(sample_rate.get() as u128) as u64;
-        state.base_position_ms = state.base_position_ms.saturating_add(advanced_ms);
+        state.base_position_ms += seconds * 1000;
         condvar.notify_all();
     }
 
@@ -2720,6 +2766,41 @@ impl SharedPcm {
 }
 
 impl StreamingSession {
+    fn describe_window(
+        &self,
+        event: crate::diagnostics::Event,
+        local_ms: u64,
+    ) -> crate::diagnostics::Event {
+        let input = if self.track.local_audio.is_some() {
+            "local_file"
+        } else if self.bytes.peer_stream() {
+            if self.pcm.inner.0.lock().unwrap().lossy {
+                "room_opus"
+            } else {
+                "room_pcm"
+            }
+        } else {
+            "provider"
+        };
+        let end = self.pcm.buffered_until_ms();
+        event
+            .reference("track_ref", &self.track_id)
+            .field("input", input)
+            .field("local_position_ms", local_ms)
+            .field("duration_ms", self.duration_ms)
+            .field("buffered_from_ms", self.pcm.base_position_ms())
+            .field("buffered_until_ms", end)
+            .field(
+                "remaining_undecoded_ms",
+                self.duration_ms.saturating_sub(end),
+            )
+            .field("decoder_finished", self.pcm.is_complete())
+            .field(
+                "sample_rate_hz",
+                self.pcm.spec().map(|(_, rate)| rate.get()),
+            )
+    }
+
     fn cancel(self) {
         self.decoder.cancel();
         self.bytes.cancel();
@@ -3360,6 +3441,7 @@ fn decode_streaming_audio(
             session_id,
             track_id: track.track_id,
             title: track.title,
+            stage: "decode",
             error,
         });
     }
@@ -4170,6 +4252,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn trimming_fractional_frames_preserves_the_decoded_end() {
+        let pcm = SharedPcm::new();
+        pcm.set_spec(
+            NonZeroU16::new(1).unwrap(),
+            NonZeroU32::new(44_100).unwrap(),
+        )
+        .unwrap();
+        pcm.push_samples(&vec![0.; 44_100 * 10]);
+        for tick in 1..=8 {
+            pcm.trim_before(tick * 1_013, 0);
+            assert_eq!(pcm.buffered_until_ms(), 10_000);
+        }
+        assert!(pcm.base_position_ms() >= 8_000);
+    }
+
+    #[test]
     fn shared_pcm_trims_consumed_samples_and_moves_base() {
         let pcm = SharedPcm::new();
         pcm.set_spec(NonZeroU16::new(1).unwrap(), NonZeroU32::new(10).unwrap())
@@ -4451,6 +4549,7 @@ pub(crate) mod tests {
             Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             Arc::clone(&position),
             event_tx,
+            None,
             "session".to_string(),
             "track".to_string(),
             2_000,
@@ -4482,6 +4581,7 @@ pub(crate) mod tests {
             Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             Arc::clone(&position),
             event_tx,
+            None,
             "session".to_string(),
             "track".to_string(),
             120_000,
@@ -4513,6 +4613,7 @@ pub(crate) mod tests {
             Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             Arc::clone(&position),
             event_tx,
+            None,
             "session".to_string(),
             "track".to_string(),
             10_000,

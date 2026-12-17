@@ -413,6 +413,86 @@ mod tests {
         }
     }
 
+    fn drained_player(duration_ms: u64) -> AudioPlayer {
+        let mut player = AudioPlayer::test_mixer();
+        let mut song = track();
+        song.duration_ms = duration_ms;
+        player
+            .prepare_resolved_stream(
+                &reqwest::Client::new(),
+                Some("start".into()),
+                "tail".into(),
+                song,
+                244_000,
+                None,
+                std::future::pending(),
+            )
+            .unwrap();
+        let pcm = player.streaming.as_ref().unwrap().pcm.clone();
+        pcm.set_spec(NonZeroU16::new(1).unwrap(), NonZeroU32::new(8_000).unwrap())
+            .unwrap();
+        pcm.push_samples(&vec![0.; 13_850 * 8]);
+        pcm.complete();
+        player.seek(251_011, true, 0).unwrap();
+        assert!(player.is_playing());
+        // Model the output callback having consumed the final sample. The next
+        // room clock correction lands after the audio but before the nominal end.
+        let session = player.streaming.as_ref().unwrap();
+        assert_eq!(pcm.buffered_until_ms(), 257_850);
+        session.position_ms.store(257_850, Ordering::Relaxed);
+        player
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clock_correction_after_consumed_eof_keeps_the_decoder() {
+        let mut player = drained_player(259_000);
+        let pcm = player.streaming.as_ref().unwrap().pcm.clone();
+        player.seek(258_711, true, 0).unwrap();
+        assert!(Arc::ptr_eq(
+            &pcm.inner,
+            &player.streaming.as_ref().unwrap().pcm.inner
+        ));
+        assert_eq!(player.position_ms(0), 257_850);
+        assert!(player.is_playing());
+        assert!(!player.is_finished(0));
+        player.seek(250_000, true, 0).unwrap();
+        assert_eq!(player.position_ms(0), 250_000);
+        player.stop();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn early_eof_still_rebases_and_records_the_previous_window() {
+        let mut player = drained_player(270_000);
+        player.seek(258_711, true, 0).unwrap();
+        let event = player
+            .drain_events()
+            .into_iter()
+            .find_map(|e| match e {
+                AudioPlayerEvent::DownloadStatus { event, .. }
+                    if event.code == "media.decoder_rebased" =>
+                {
+                    Some(event)
+                }
+                _ => None,
+            })
+            .unwrap();
+        player.stop();
+        assert_eq!(event.details["reason"], "past_eof");
+        assert_eq!(event.details["input"], "provider");
+        assert_eq!(event.details["local_position_ms"], 257_850);
+        assert_eq!(event.details["position_ms"], 258_711);
+        assert_eq!(event.details["drift_ms"], 861);
+        assert_eq!(event.details["buffered_until_ms"], 257_850);
+        assert_eq!(event.details["duration_ms"], 270_000);
+        assert_eq!(event.details["decoder_finished"], true);
+        assert_eq!(event.details["sample_rate_hz"], 8_000);
+        assert!(
+            !serde_json::to_string(&event)
+                .unwrap()
+                .contains("BV1Aa411N7ab")
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn provider_opening_survives_clock_ticks_and_reports_the_join_window() {
         let mut player = AudioPlayer::test_mixer();

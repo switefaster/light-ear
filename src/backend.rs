@@ -1838,19 +1838,18 @@ async fn run_network_with_output(
                             .await?;
                         }
                         FinishedPlaybackRole::Follower => {
+                            let ended = Event::detail(
+                                "playback.waiting_for_leader",
+                                "This device reached the end of the track and is waiting for the leader.",
+                            );
+                            let ended = describe_playback(ended, music.playback_state(), &audio_player);
                             if let Some(player) = audio_player.as_mut() {
                                 player.stop();
                             }
                             let state =
                                 music.stop_current_playback(local_peer_id, current_timestamp_micros());
                             send_playback_view(&ui, &state).await;
-                            send_status(
-                                &ui,
-                                Event::detail(
-                                    "playback.ended_local",
-                                    "This device reached the end of the track and is waiting for the leader."),
-                            )
-                            .await;
+                            send_status(&ui, ended).await;
                         }
                     }
                 }
@@ -3846,6 +3845,7 @@ async fn apply_wire_message(
                                     "The leader confirmed the prepared playback state.",
                                 )
                                 .reference("operation", &op.operation_id)
+                                .reference("session", &op.state.session_id)
                                 .recovers("playback.waiting"),
                             )
                             .await;
@@ -5367,6 +5367,34 @@ fn is_audio_output_error(error: &anyhow::Error) -> bool {
     .any(|needle| message.contains(needle))
 }
 
+fn describe_playback(
+    mut event: Event,
+    state: Option<&PlaybackState>,
+    audio_player: &Option<player::AudioPlayer>,
+) -> Event {
+    let Some(state) = state else { return event };
+    event = event
+        .reference("session", &state.session_id)
+        .reference("leader", &state.leader_peer_id)
+        .field("state_version", state.state_version)
+        .field(
+            "room_position_ms",
+            playback_position_ms(state, current_timestamp_micros()),
+        );
+    if let Some(track) = &state.track {
+        event = event
+            .reference("track_ref", &track.track_id)
+            .field("duration_ms", track.duration_ms);
+        if let Some(player) = audio_player.as_ref().filter(|player| {
+            player.current_session_id() == Some(&state.session_id)
+                && player.current_track_id() == Some(&track.track_id)
+        }) {
+            return player.describe_stream(event);
+        }
+    }
+    event
+}
+
 async fn handle_audio_player_events(
     events: Vec<player::AudioPlayerEvent>,
     music: &mut MusicState,
@@ -5614,6 +5642,7 @@ async fn handle_audio_player_events(
                 session_id,
                 track_id,
                 title,
+                stage,
                 error,
             } => {
                 let preparing = operation_id.as_deref().is_some_and(|id| {
@@ -5670,15 +5699,24 @@ async fn handle_audio_player_events(
                     error: Some(error.clone()),
                 };
                 let _ = ui.send(UiEvent::PlaybackCache(Some(view))).await;
-                send_status(
-                    ui,
-                    Event::track_message("playback.stream_failed", Level::Error, &title, |title| {
+                let state = if preparing {
+                    buffer.active().map(|op| &op.state)
+                } else {
+                    music.playback_state()
+                };
+                let title = state.map(playback_state_title).unwrap_or(&title);
+                let mut event =
+                    Event::track_message("playback.stream_failed", Level::Error, title, |title| {
                         format!("Could not read audio for “{title}”.")
                     })
-                    .reference("session", &session_id)
-                    .cause(&error),
-                )
-                .await;
+                    .field("stage", stage)
+                    .field("preparing", preparing)
+                    .field("cause", "Unclassified audio failure")
+                    .cause(&error);
+                if let Some(op) = &operation_id {
+                    event = event.reference("operation", op);
+                }
+                send_status(ui, describe_playback(event, state, audio_player)).await;
 
                 if let Some(operation_id) = operation_id.filter(|_| preparing) {
                     if let Some(state) = buffer
@@ -5894,19 +5932,25 @@ async fn handle_audio_player_events(
                 }
             }
             player::AudioPlayerEvent::Ended {
+                operation_id,
                 session_id,
                 track_id,
             } => {
-                if music.playback_state().is_some_and(|state| {
-                    playback_state_matches_track(state, &session_id, &track_id)
-                }) {
+                if !buffer.is_active()
+                    && music_stream_event_matches(music, &session_id, &track_id)
+                    && audio_player.as_ref().is_some_and(|player| {
+                        player.current_session_id() == Some(&session_id)
+                            && player.current_track_id() == Some(&track_id)
+                            && player.decoder_operation() == operation_id.as_deref()
+                    })
+                {
+                    let event = Event::detail(
+                        "playback.ended_local",
+                        "This device consumed the final decoded audio sample.",
+                    );
                     send_status(
                         ui,
-                        Event::detail(
-                            "playback.ended_local",
-                            "This device reached the end of the track.",
-                        )
-                        .reference("track", &track_id),
+                        describe_playback(event, music.playback_state(), audio_player),
                     )
                     .await;
                 }
@@ -6083,22 +6127,22 @@ async fn maybe_pause_for_buffer_health_loss(
                 publish_playback_state(swarm, topic, targets, &state)?;
                 send_playback_view(ui, &state).await;
             }
-            send_status(
-                ui,
-                Event::warn(
-                    "playback.quorum_lost",
-                    format!("Room playback paused for buffering at {}. {healthy} of {} listeners have enough audio and {threshold} are required.",display_position(position_ms),expected.len()))
-                    .reference("session",&current.session_id)
-                    .field("healthy",healthy)
-                    .field("required",threshold)
-                    .field("missing_reports",gaps.missing)
-                    .field("not_ready_reports",gaps.not_ready)
-                    .field("stale_ready_reports",gaps.stale_ready)
-                    .field("short_ready_reports",gaps.short_ready)
-                    .field("position_ms",position_ms)
-                    .field("low_watermark_ms",media_cache::LOW_WATERMARK_MS.min(track.duration_ms.saturating_sub(position_ms))),
+            let event = Event::warn(
+                "playback.quorum_lost",
+                format!(
+                    "Room playback paused for buffering at {}. {healthy} of {} listeners have enough audio and {threshold} are required.",
+                    display_position(position_ms), expected.len()
+                ),
             )
-            .await;
+            .field("healthy", healthy)
+            .field("required", threshold)
+            .field("missing_reports", gaps.missing)
+            .field("not_ready_reports", gaps.not_ready)
+            .field("stale_ready_reports", gaps.stale_ready)
+            .field("short_ready_reports", gaps.short_ready)
+            .field("position_ms", position_ms)
+            .field("low_watermark_ms", media_cache::LOW_WATERMARK_MS.min(track.duration_ms.saturating_sub(position_ms)));
+            send_status(ui, describe_playback(event, Some(&current), audio_player)).await;
             begin_buffer_operation(
                 buffer,
                 music,
@@ -6366,10 +6410,31 @@ fn prepare_wait(op: &BufferOperation) -> Event {
         .count();
     let position = op.state.position_ms;
     let title = track_label(playback_state_title(&op.state));
-    Event::info(
+    let mut event = Event::info(
         "playback.waiting",
-        format!("{} at {} is waiting for audio for “{title}”. {ready} of {count} listeners ready, {threshold} required.",buffer_action(&op.kind),display_position(position)))
-        .reference("operation",&op.operation_id).field("position_ms",position).field("expected",count).field("ready",ready).field("required",threshold)
+        format!(
+            "{} at {} is waiting for audio for “{title}”. {ready} of {count} listeners ready, {threshold} required.",
+            buffer_action(&op.kind), display_position(position)
+        ),
+    )
+        .reference("operation", &op.operation_id)
+        .reference("session", &op.state.session_id)
+        .reference("leader", &op.state.leader_peer_id)
+        .field("state_version", op.state.state_version)
+        .field("action", buffer_action(&op.kind))
+        .field("position_ms", position)
+        .field("expected", count)
+        .field("ready", ready)
+        .field("required", threshold);
+    if let Some(track) = &op.state.track {
+        event = event
+            .reference("track_ref", &track.track_id)
+            .field("duration_ms", track.duration_ms);
+    }
+    if let Some(item_id) = &op.queue_item_id {
+        event = event.reference("item", item_id);
+    }
+    event
 }
 
 async fn resolve_buffer_operation(
@@ -6565,6 +6630,7 @@ async fn resolve_buffer_operation(
                     "playback.committed",
                     format!("Playback started at {}. {ready} listeners are ready and {threshold} are required.",display_position(operation.state.position_ms)))
                     .reference("operation",&operation.operation_id)
+                    .reference("session",&operation.state.session_id)
                     .field("ready",ready)
                     .field("required",threshold)
                     .recovers("playback.waiting"),
@@ -7091,6 +7157,11 @@ async fn stop_current_playback(
     reason: &str,
     ui: &mpsc::Sender<UiEvent>,
 ) -> Result<()> {
+    let stopped = describe_playback(
+        Event::info("playback.stopped", "Room playback stopped.").label("reason", reason),
+        music.playback_state(),
+        audio_player,
+    );
     if let Some(player) = audio_player.as_mut() {
         player.stop();
     }
@@ -7108,11 +7179,7 @@ async fn stop_current_playback(
     let state = music.stop_current_playback(local_peer_id, current_timestamp_micros());
     publish_playback_state(swarm, topic, targets, &state)?;
     send_playback_view(ui, &state).await;
-    send_status(
-        ui,
-        Event::info("playback.stopped", "Room playback stopped.").label("reason", reason),
-    )
-    .await;
+    send_status(ui, stopped).await;
     Ok(())
 }
 
@@ -7501,6 +7568,7 @@ async fn execute_vote_action(
                     format!("The room skipped “{title}”.")
                 })
                 .reference("vote", &proposal.vote_id);
+            let skipped = describe_playback(skipped, music.playback_state(), audio_player);
             if let Some(player) = audio_player.as_mut() {
                 player.stop();
             }
@@ -8208,6 +8276,20 @@ async fn apply_remote_playback_state(
 ) -> Result<()> {
     let now = current_timestamp_micros();
     let desired_position = playback_position_ms(state, now);
+    if let Some(previous) = music.playback_state().filter(|previous| {
+        previous.track.is_some()
+            && (state.track.is_none() || state.session_id != previous.session_id)
+    }) {
+        let event = Event::detail(
+            "playback.remote_transition",
+            "A room playback update replaced the active track.",
+        )
+        .reference("next_session", &state.session_id)
+        .reference("next_leader", &state.leader_peer_id)
+        .field("next_idle", state.track.is_none())
+        .field("next_state_version", state.state_version);
+        send_status(ui, describe_playback(event, Some(previous), audio_player)).await;
+    }
     if state.track.is_none() {
         if let Some(player) = audio_player.as_mut() {
             player.stop();
@@ -10932,6 +11014,9 @@ mod tests {
                 skipped.details["vote"],
                 crate::diagnostics::short_ref(&vote.vote_id)
             );
+            assert!(skipped.details["session"].is_string());
+            assert!(skipped.details["track_ref"].is_string());
+            assert!(skipped.details["room_position_ms"].is_u64());
             assert!(serde_json::to_string(&skipped).unwrap().contains(title));
         }
         owner.abort();
@@ -11070,6 +11155,11 @@ mod tests {
         assert!(e.message.contains("1 of 3 listeners ready, 2 required"));
         assert_eq!(e.details["position_ms"], 195000);
         assert_eq!(e.details["operation"], crate::diagnostics::short_ref(id));
+        assert_eq!(
+            e.details["session"],
+            crate::diagnostics::short_ref("session")
+        );
+        assert_eq!(e.details["leader"], crate::diagnostics::short_ref(leader));
         assert!(
             !serde_json::to_string(&e)
                 .unwrap()

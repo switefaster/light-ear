@@ -144,6 +144,35 @@ impl Event {
                 "waiting for an audio source",
                 "No peer supplied the required audio",
             ),
+            (
+                "audio ended before the requested playback window",
+                "Audio ended before the requested position was ready",
+            ),
+            ("failed to seek streaming audio", "Audio seek failed"),
+            (
+                "failed to probe streaming audio format",
+                "Audio format probe failed",
+            ),
+            (
+                "failed to read streaming audio packet",
+                "Audio packet read failed",
+            ),
+            (
+                "streaming audio reset required",
+                "Audio stream requires a decoder reset",
+            ),
+            (
+                "audio format changed while streaming",
+                "Audio format changed during playback",
+            ),
+            (
+                "does not contain a supported track",
+                "No supported audio stream was found",
+            ),
+            (
+                "failed to create streaming audio decoder",
+                "Could not initialize audio decoder",
+            ),
             ("cache is full", "Local audio cache is full"),
             ("no audio track", "No audio track was found"),
             ("permission", "Permission denied"),
@@ -371,6 +400,37 @@ mod tests {
             );
             assert!(event.live_feedback().unwrap().message.contains(&title));
             assert!(!serde_json::to_string(&event).unwrap().contains(private));
+        }
+    }
+
+    #[test]
+    fn playback_causes_classify_stream_failures_without_recording_raw_errors() {
+        for (error, label) in [
+            (
+                "failed to seek streaming audio to 258711ms",
+                "Audio seek failed",
+            ),
+            (
+                "audio ended before the requested playback window",
+                "Audio ended before the requested position was ready",
+            ),
+            (
+                "failed to read streaming audio packet",
+                "Audio packet read failed",
+            ),
+            (
+                "streaming audio reset required",
+                "Audio stream requires a decoder reset",
+            ),
+        ] {
+            let event = Event::error("playback.stream_failed", "Failed")
+                .cause(format!("{error}: https://private.example/?token=secret"));
+            assert_eq!(event.details["cause"], label);
+            assert!(
+                !serde_json::to_string(&event)
+                    .unwrap()
+                    .contains("private.example")
+            );
         }
     }
 

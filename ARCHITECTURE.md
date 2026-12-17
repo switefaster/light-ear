@@ -229,6 +229,13 @@ Current rules:
   duration. At decoder EOF, a subsecond difference from the whole-second
   Bilibili duration counts as complete for health. The desktop still receives
   the measured cache range.
+- Trim consumed PCM in whole seconds so repeated conversion between frames and
+  milliseconds preserves the decoded end at 44.1 kHz. After output drains a
+  completed, nonempty stream, a forward clock correction into the final
+  1,500 ms of missing audio waits for the room clock to reach track duration.
+  This grace applies only when the entire missing tail fits within 1,500 ms.
+  Earlier seeks and larger gaps still use the usual recovery path. Readiness
+  and health keep their own thresholds.
 - The first accepted readiness vote can fill a missing health report. Each
   sender sequences its health reports so a slower tree cannot overwrite newer
   coverage or a real underrun. Older peers omit the sequence and refresh flag.
@@ -407,6 +414,19 @@ and sequence IDs, combines repeated incidents, and broadcasts the same records t
 Settings. A cross-process file lock protects daily UTC JSONL segments up to 5 MiB.
 Retention is 14 days and 50 MiB per device. Export reads the current launch from
 the native journal, including diagnostics, and uses the native save dialog.
+
+Correlate playback transitions by the short session and track references.
+`playback.waiting` records the preparation operation and the queue item when
+available. A resumed stream may reuse an older decoder operation. When a
+remote update ends or replaces an active session, `playback.remote_transition`
+links the previous session and leader to their successors.
+`playback.ended_local` records the output reaching EOF, while
+`playback.waiting_for_leader` records a follower waiting for the next track.
+`media.decoder_rebased` captures the previous decoded window, local position,
+drift and new target before replacing the decoder. `playback.stream_failed`
+adds the worker stage and a controlled cause. Compare these with
+`playback.leader_failed`, `playback.listener_failed` and the vote reference
+on `playback.skipped` to distinguish room advancement from a local failure.
 
 Queue confirmations, completed skips and playback failures use the track's display title.
 Journal messages, structured track fields and exports preserve punctuation in
