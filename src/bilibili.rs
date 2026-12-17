@@ -51,6 +51,28 @@ pub(crate) struct BilibiliVideoInfo {
 }
 
 impl BilibiliVideoInfo {
+    pub(crate) fn queue_metadata(
+        &self,
+        bvid: String,
+        part: Option<usize>,
+    ) -> Option<crate::core::QueueMetadata> {
+        use crate::core::{QueueMetadata, QueueReply};
+        if part.is_none()
+            && let Some(QueueReply::ChoosePart { title, parts, .. }) = self.picker(&bvid)
+        {
+            return Some(QueueMetadata::Parts { bvid, title, parts });
+        }
+        let part = part.unwrap_or(1);
+        let page = self.pages.get(part.checked_sub(1)?)?;
+        Some(QueueMetadata::Bilibili {
+            bvid,
+            part,
+            cid: page.cid,
+            title: format!("{} - {}", self.title, page.part),
+            duration_ms: page.duration.checked_mul(1000)?,
+        })
+    }
+
     pub(crate) fn picker(&self, bvid: &str) -> Option<crate::core::QueueReply> {
         (self.pages.len() > 1).then(|| crate::core::QueueReply::ChoosePart {
             bvid: bvid.to_owned(),
@@ -264,7 +286,7 @@ pub(crate) enum SongInput {
     Netease(String),
 }
 
-fn url_part(url: &Url) -> Result<Option<usize>> {
+pub(crate) fn url_part(url: &Url) -> Result<Option<usize>> {
     let mut part = None;
     for (_, value) in url
         .query_pairs()
@@ -714,11 +736,11 @@ fn bilibili_api_get(
         .header("origin", BILIBILI_ORIGIN)
 }
 
-fn video_referer(bvid: &str) -> String {
+pub(crate) fn video_referer(bvid: &str) -> String {
     format!("https://www.bilibili.com/video/{bvid}/")
 }
 
-fn share_urls(text: &str) -> impl Iterator<Item = Url> + '_ {
+pub(crate) fn share_urls(text: &str) -> impl Iterator<Item = Url> + '_ {
     text.split(|ch: char| ch.is_whitespace() || is_url_hard_stop_char(ch))
         .filter_map(|token| {
             let token = token.trim_matches(is_url_trim_char);

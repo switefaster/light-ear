@@ -11,6 +11,15 @@ const HOME: &str = "https://music.163.com/";
 const INVALID_SONG: &str = "Enter a NetEase song ID or song link.";
 const UNAVAILABLE: &str = "This NetEase song is unavailable for public playback.";
 
+#[derive(Debug)]
+pub(crate) struct RestrictedSong;
+impl std::fmt::Display for RestrictedSong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(UNAVAILABLE)
+    }
+}
+impl std::error::Error for RestrictedSong {}
+
 pub(crate) fn client() -> Result<Client> {
     // The public media endpoint redirects to an expiring, sometimes HTTP, CDN URL.
     // Inspect that redirect locally and fetch the audio over HTTPS.
@@ -49,7 +58,7 @@ fn song_link_id(url: &Url) -> Option<NonZeroU64> {
     numeric_id(path.strip_prefix("/song/")?)
 }
 
-async fn input_id(client: &Client, input: &str) -> Result<NonZeroU64> {
+pub(crate) async fn input_id(client: &Client, input: &str) -> Result<NonZeroU64> {
     let input = input.trim();
     if let Some(id) = numeric_id(input) {
         return Ok(id);
@@ -147,8 +156,11 @@ impl SongDetail {
             .into_iter()
             .find(|s| s.id == id.get())
             .context(UNAVAILABLE)?;
+        if matches!(song.fee, Some(1 | 4)) {
+            return Err(RestrictedSong.into());
+        }
         ensure!(
-            song.duration > 0 && !song.name.trim().is_empty() && !matches!(song.fee, Some(1 | 4)),
+            song.duration > 0 && !song.name.trim().is_empty(),
             "{UNAVAILABLE}"
         );
         let artists = song
@@ -163,28 +175,40 @@ impl SongDetail {
         } else {
             format!("{} — {artists}", song.name)
         };
-        Ok(PlaybackTrack {
-            track_id: format!("netease:{id}"),
-            title,
-            source_kind: "netease".into(),
-            bvid: String::new(),
-            part: 0,
-            duration_ms: song.duration,
-            audio_url: media_url(id),
-            audio_backups: Vec::new(),
-            referer: HOME.into(),
-            media_init_range: None,
-            media_index_range: None,
-            media_is_progressive: false,
-            local_audio: None,
-        })
+        Ok(public_track(id, title, song.duration))
+    }
+}
+
+pub(crate) fn public_track(id: NonZeroU64, title: String, duration_ms: u64) -> PlaybackTrack {
+    PlaybackTrack {
+        track_id: format!("netease:{id}"),
+        title,
+        source_kind: "netease".into(),
+        bvid: String::new(),
+        part: 0,
+        duration_ms,
+        audio_url: media_url(id),
+        audio_backups: Vec::new(),
+        referer: HOME.into(),
+        media_init_range: None,
+        media_index_range: None,
+        media_is_progressive: false,
+        local_audio: None,
     }
 }
 
 pub(crate) async fn resolve_track(client: &Client, input: &str) -> Result<PlaybackTrack> {
     let id = input_id(client, input).await?;
+    song_detail(client, id, &format!("{ORIGIN}/api/song/detail/")).await
+}
+
+pub(crate) async fn song_detail(
+    client: &Client,
+    id: NonZeroU64,
+    endpoint: &str,
+) -> Result<PlaybackTrack> {
     client
-        .get(format!("{ORIGIN}/api/song/detail/"))
+        .get(endpoint)
         .query(&[("id", id.to_string()), ("ids", format!("[{id}]"))])
         .header(header::REFERER, HOME)
         .send()

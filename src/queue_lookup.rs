@@ -1,8 +1,9 @@
 //! Online queue lookups run in the same ordered stream as local imports.
 use std::sync::{Arc, Mutex};
 
+use super::queue_assist::Helpers;
 use super::{Duration, Instant, LocalMediaResolver, PlaybackTrack, Result, bilibili, netease};
-use crate::core::{QueueReply, QueueResponder};
+use crate::core::{QueueQuery, QueueReply, QueueResponder};
 
 pub(super) enum PendingTrack {
     Import(
@@ -15,6 +16,15 @@ pub(super) enum PendingTrack {
 pub(super) enum OnlineLookup {
     Track(PlaybackTrack),
     Parts(QueueReply),
+}
+
+impl OnlineLookup {
+    pub(super) fn into_track(self, provider: &str) -> Result<PlaybackTrack> {
+        match self {
+            Self::Track(track) if track.source_kind == provider => Ok(track),
+            _ => anyhow::bail!("invalid song input"),
+        }
+    }
 }
 
 struct Video {
@@ -40,7 +50,7 @@ impl VideoCache {
 }
 
 impl LocalMediaResolver {
-    async fn queue_video_info(
+    pub(super) async fn queue_video_info(
         &self,
         client: &reqwest::Client,
         bvid: &str,
@@ -71,17 +81,72 @@ impl LocalMediaResolver {
         Ok(info)
     }
 
+    pub(super) async fn parse_song(&self, input: &str) -> Result<QueueQuery> {
+        Ok(
+            match bilibili::song_input(&self.no_redirect_http, input).await? {
+                bilibili::SongInput::Netease(song) => QueueQuery::Netease {
+                    id: netease::input_id(&self.no_redirect_http, &song).await?,
+                },
+                bilibili::SongInput::Bilibili { bvid, part } => QueueQuery::Bilibili { bvid, part },
+            },
+        )
+    }
+
+    pub(super) async fn song_detail(&self, id: std::num::NonZeroU64) -> Result<PlaybackTrack> {
+        #[cfg(test)]
+        if let Some(endpoint) = &self.test_media_url {
+            return netease::song_detail(&self.no_redirect_http, id, endpoint).await;
+        }
+        netease::resolve_track(&self.no_redirect_http, &id.to_string()).await
+    }
+
     pub(super) async fn lookup_song(
         &self,
         client: &reqwest::Client,
         input: &str,
         known: Vec<PlaybackTrack>,
+        helpers: Option<Helpers>,
     ) -> Result<OnlineLookup> {
-        let track = match bilibili::song_input(&self.no_redirect_http, input).await? {
-            bilibili::SongInput::Netease(song) => {
-                netease::resolve_track(&self.no_redirect_http, &song).await?
-            }
-            bilibili::SongInput::Bilibili { bvid, part } => {
+        // Keep the ordered queue slot and reserve time inside the 45s budget
+        // for helpers even if the local provider silently drops connections.
+        let mut parsed = None;
+        let local = async {
+            let query = self.parse_song(input).await?;
+            parsed = Some(query.clone());
+            self.lookup_local(client, query, known).await
+        };
+        let seconds = if helpers.is_some() { 20 } else { 45 };
+        let error = match tokio::time::timeout(Duration::from_secs(seconds), local)
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("song lookup timed out")))
+        {
+            Ok(found) => return Ok(found),
+            Err(error) => error,
+        };
+        if !error.is::<netease::RestrictedSong>()
+            && !error
+                .chain()
+                .any(|cause| cause.to_string().contains("does not exist"))
+            && let Some(helpers) = helpers
+            && let Some(query) = parsed.or_else(|| super::queue_assist::short_query(input))
+        {
+            return helpers
+                .lookup(query)
+                .await
+                .ok_or_else(|| error.context("room metadata lookup failed"));
+        }
+        Err(error)
+    }
+
+    async fn lookup_local(
+        &self,
+        client: &reqwest::Client,
+        query: QueueQuery,
+        known: Vec<PlaybackTrack>,
+    ) -> Result<OnlineLookup> {
+        let track = match query {
+            QueueQuery::Netease { id } => self.song_detail(id).await?,
+            QueueQuery::Bilibili { bvid, part } => {
                 if part.is_none()
                     && let Some(picker) = self.queue_video_info(client, &bvid).await?.picker(&bvid)
                 {
@@ -94,6 +159,7 @@ impl LocalMediaResolver {
                     self.resolve(client, &bvid, part, None).await?
                 }
             }
+            QueueQuery::Short { .. } => anyhow::bail!("unresolved song link"),
         };
         Ok(OnlineLookup::Track(track))
     }
@@ -113,7 +179,11 @@ pub(super) fn user_error(error: &anyhow::Error) -> String {
         crate::diagnostics::Event::cause_label(&reason)
             .unwrap_or("Could not load this song. Check the link and try again.")
     };
-    message.to_owned()
+    if reason.starts_with("room metadata lookup failed") {
+        format!("{message} The room lookup also failed.")
+    } else {
+        message.to_owned()
+    }
 }
 
 #[cfg(test)]
@@ -157,13 +227,18 @@ mod tests {
         };
         set_pages(vec![intro.clone(), finale]);
         assert!(matches!(
-            resolver.lookup_song(&http, bvid, known()).await.unwrap(),
+            resolver
+                .lookup_song(&http, bvid, known(), None)
+                .await
+                .unwrap(),
             OnlineLookup::Parts(_)
         ));
         for part in [1, 2] {
             let link = format!("https://www.bilibili.com/video/{bvid}/?p={part}");
-            let OnlineLookup::Track(track) =
-                resolver.lookup_song(&http, &link, known()).await.unwrap()
+            let OnlineLookup::Track(track) = resolver
+                .lookup_song(&http, &link, known(), None)
+                .await
+                .unwrap()
             else {
                 panic!("explicit part should skip the picker")
             };
@@ -171,7 +246,7 @@ mod tests {
         }
         set_pages(vec![intro]);
         assert!(
-            matches!(resolver.lookup_song(&http, bvid, known()).await.unwrap(), OnlineLookup::Track(track) if track.part == 1)
+            matches!(resolver.lookup_song(&http, bvid, known(), None).await.unwrap(), OnlineLookup::Track(track) if track.part == 1)
         );
     }
 }

@@ -296,6 +296,7 @@ pub enum FrontendEvent {
         peers: Vec<PeerTraffic>,
     },
     Topology(TopologyView),
+    QueueLookupAssistance(bool),
     AudioImport {
         id: String,
         title: String,
@@ -395,6 +396,18 @@ pub enum WireMessage {
         messages: Vec<ChatRecord>,
         #[serde(default)]
         nonce: u64,
+    },
+    // The signed gossip author is the requester or supplier. These messages
+    // carry no queue edit, requester credentials, or playable media address.
+    QueueLookupRequest {
+        target: String,
+        nonce: u64,
+        query: QueueQuery,
+    },
+    QueueLookupResponse {
+        target: String,
+        nonce: u64,
+        result: Option<QueueMetadata>,
     },
     PlaybackState {
         state: PlaybackState,
@@ -507,7 +520,47 @@ pub enum WireMessage {
     },
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "provider", rename_all = "snake_case", deny_unknown_fields)]
+pub enum QueueQuery {
+    Bilibili {
+        bvid: String,
+        part: Option<usize>,
+    },
+    Netease {
+        id: std::num::NonZeroU64,
+    },
+    Short {
+        host: String,
+        code: String,
+        part: Option<usize>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum QueueMetadata {
+    Bilibili {
+        bvid: String,
+        part: usize,
+        cid: u64,
+        title: String,
+        duration_ms: u64,
+    },
+    Parts {
+        bvid: String,
+        title: String,
+        parts: Vec<VideoPart>,
+    },
+    Netease {
+        id: std::num::NonZeroU64,
+        title: String,
+        duration_ms: u64,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VideoPart {
     pub number: usize,
     pub title: String,

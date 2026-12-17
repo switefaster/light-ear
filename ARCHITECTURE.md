@@ -458,7 +458,28 @@ One recent video metadata response is reusable within the room for two minutes.
 `src/queue_lookup.rs` uses the ordered import stream, including the shared
 Bilibili cooldown. Each request has a 45-second lookup deadline and a room-bound
 reply. Room changes discard pending lookups. The form unlocks on a part list,
-an error or a confirmed queue addition. Pasted links and redirects stay local.
+an error or a confirmed queue addition.
+
+When other listeners are available, the local attempt has up to 20 seconds.
+If the provider fails, `src/queue_assist.rs` can ask up to four signed members
+in sequence, preferring the last successful helper. Each attempt allows six
+seconds including up to five seconds of helper work. The original requester
+retains the ordered queue slot and creates the item exactly once. The helper
+only fetches public metadata. A failed helper never forwards the request.
+Explicit NetEase fee restrictions still stop the lookup.
+
+`QueueLookupRequest` and `QueueLookupResponse` use the existing signed room
+gossip trees. Targeting determines who acts on a message. Room participants
+and forwarding peers can see its contents. Send a canonical provider ID and
+optional part, or a validated short-link host and code if local expansion
+failed. Discard share prose and tracking parameters. Validate the target,
+signed author, current membership, pending nonce, provider, known identity
+and explicit part before accepting a size-limited reply. The public metadata
+can include a part picker, but no playback URL, file path or queue mutation.
+The requester reconstructs the track and normal playback resolves local media
+or uses signed room audio. Limit helpers to two concurrent jobs and eight
+requests per sender, 24 total, per 30 seconds. Switching rooms drops both
+pending requests and helper jobs.
 
 Clipboard-based queue auto-fill uses a Rust-side Tauri clipboard-manager command
 first, with WebView `navigator.clipboard` only as a fallback. The Rust command

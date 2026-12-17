@@ -123,6 +123,13 @@ existing chat history should leave the badge clear.
 4. Submit an invalid part or broken link. Check that the input is retained,
    an error is visible and retry works. Leave the room during an outstanding
    request and confirm nothing appears in the next room.
+5. Block provider access on A and keep B connected with access. From A add
+   a NetEase ID and a multipart BV ID. Look for **Asking the room…**, choose
+   the second part and verify both queues list A as requester exactly once
+   per item. Only A should be able to remove those items without a vote.
+   Repeat with a short link. Check playback through signed room audio and
+   that the source icon opens the selected part. Disconnect B or block both
+   providers, then confirm the input unlocks on failure and preserves the text.
 
 ## Queue Rules
 

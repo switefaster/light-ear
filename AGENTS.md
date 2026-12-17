@@ -21,6 +21,7 @@ connections when direct addresses become usable so relay traffic stays bounded.
 - `src/media_exchange.rs` scopes the existing media protocol to each connection. Pair each request ID with its connection ID, including errors and upload completions.
 - `src/core.rs`: shared protocol and UI-facing data types plus small utilities.
 - `src/netease.rs`: NetEase Music song metadata and public MP3 resolution. Share the canonical song ID and public endpoint. Resolve expiring CDN URLs locally for playback and lookahead.
+- `src/queue_assist.rs` handles public metadata fallback for blocked online adds. Keep queue edits on the original requester and target only signed room members over the existing gossip trees.
 - `src/bin/light-ear-relay.rs`: public relay/rendezvous node plus topology
   dashboard.
 - `src/bin/light-ear-relay/identity_file.rs` and `identity_windows.rs` manage
@@ -55,7 +56,7 @@ boundaries:
 - `cargo check --manifest-path src-tauri\Cargo.toml`
 - `npm.cmd run build`
 - `node --test desktop/src/*.test.js` for queue entry, room notices, playback cache transitions, local traffic display and accounting.
-- `cargo test --lib --locked queue_input` for URL parsing, short-link redirects, Bilibili parts and cancellation on room changes.
+- `cargo test --lib --locked queue_input` for URL parsing, redirects, multipart selection, blocked-provider loopback, helper isolation and cancellation on room changes.
 - `cargo test --locked --manifest-path src-tauri/Cargo.toml` for native desktop checks including vote notification deduplication.
 - `cargo test --lib --locked two_one_mbps_circuits_sustain_full_quality_together` and `cargo test --lib --locked slow_listener_uses_signed_opus_without_restarting_the_room` exercise shaped routes and the signed fallback. Both desktop builds need CMake, a native compiler and the bundled Opus notices.
 - `cargo test --lib --locked three_relays_move_verified_pieces_off_a_congested_circuit` for automatic relay balancing with shaped loopback traffic.
@@ -335,6 +336,12 @@ Keep their real libp2p transports and run the full suite with both decoder confi
   before following it. Keep queue edits locked until the request settles.
   Use the same local link compaction for autofill and paste. Retain explicit
   part parameters for native validation and leave redirect resolution to Add.
+- Keep assisted lookups in the same ordered queue slot and 45-second deadline.
+  Helpers can return public metadata for validated IDs and supported short
+  codes. Never send pasted text, tracking parameters or CDN URLs in these
+  messages. Match the signed author, pending nonce, provider, ID and explicit
+  part. Keep the helper work bounded, prevent recursive requests and drop all
+  outstanding lookups and helper work on a room change.
 - Clipboard-based queue auto-fill should use the Tauri clipboard-manager
   command first and fall back to the WebView `navigator.clipboard` API only if
   the command fails. On Linux, clipboard reads must not run on the main thread.

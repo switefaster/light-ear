@@ -1174,7 +1174,7 @@ function QueueDrawer({ open, room, items, localPeerId, callCommand, onClose, onR
                 }} />
               {busy && <span className="queue-resolving" role="status">
                 <span className="queue-waves" aria-hidden="true"><i /><i /><i /><i /><i /></span>
-                Resolving song…
+                {room.queueLookupAssistance ? "Asking the room…" : "Resolving song…"}
               </span>}
             </div>
             <button className="btn primary" type="submit" disabled={busy || !input.trim()}>
@@ -1691,7 +1691,7 @@ function applyBackendEvent(current, event) {
     case "room_directory": {
       const {active, rooms} = event.payload;
       if (active === current.active) return {...current, rooms};
-      return {...current, active, rooms, networkMetrics: null, audioImports:{}, mediaMetrics:null, messages: [], ...roomActivity(event.at), toasts: [], peerNames: [], playback: null, playbackCache: null, playbackBuffer: null, queue: null, vote: null, peerCount: 0, hadPeers: false, peerDropAlert: false};
+      return {...current, active, rooms, networkMetrics: null, audioImports:{}, mediaMetrics:null, messages: [], ...roomActivity(event.at), toasts: [], peerNames: [], playback: null, playbackCache: null, playbackBuffer: null, queue: null, queueLookupAssistance: false, vote: null, peerCount: 0, hadPeers: false, peerDropAlert: false};
     }
     case "peer_count": {
       const peerCount = Math.max(0, Number(event.payload) || 0);
@@ -1719,6 +1719,8 @@ function applyBackendEvent(current, event) {
     case "playback_cache":
     case "playback_buffer":
       return updatePlayback(current, event);
+    case "queue_lookup_assistance":
+      return { ...current, queueLookupAssistance: event.payload };
     case "queue":
       return updateQueue(current, event);
     case "vote":

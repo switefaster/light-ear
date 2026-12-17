@@ -3,6 +3,8 @@ mod observed_gossip;
 use observed_gossip::Observed;
 #[path = "overlay.rs"]
 mod overlay;
+#[path = "queue_assist.rs"]
+mod queue_assist;
 #[path = "queue_lookup.rs"]
 mod queue_lookup;
 use crate::core::format_duration_ms as display_position;
@@ -457,6 +459,7 @@ async fn run_network_with_output(
     let mut local_media = LocalMediaResolver::new()?;
     let mut pending_tracks =
         futures::stream::FuturesOrdered::<futures::future::BoxFuture<'static, PendingTrack>>::new();
+    let mut queue_assistance = queue_assist::Assistance::default();
     let mut failed_audio_sessions = HashSet::new();
     let mut buffer_coordinator = BufferCoordinator::new();
     let mut playback_health = PlaybackHealth::new();
@@ -770,7 +773,20 @@ async fn run_network_with_output(
                     }
                 }
             },
+            Some(ask) = queue_assistance.requests.recv() => {
+                if queue_assistance.ask(&mut swarm, &topic, ask) {
+                    let _ = ui.send(UiEvent::QueueLookupAssistance(true)).await;
+                    send_status(&ui, Event::detail("queue.lookup_requested",
+                        "Asked a room member to look up public song details.")).await;
+                }
+            }
+            Some(answer) = queue_assistance.jobs.next(), if !queue_assistance.jobs.is_empty() => {
+                queue_assist::Assistance::respond(&mut swarm, &topic, answer);
+            }
             Some(pending) = pending_tracks.next(), if !pending_tracks.is_empty() => {
+                if !matches!(pending, PendingTrack::Import(Some(_), _)) {
+                    let _ = ui.send(UiEvent::QueueLookupAssistance(false)).await;
+                }
                 let (import_id, resolved, reply) = match pending {
                     PendingTrack::Import(id, track) => (id, track, None),
                     PendingTrack::Online(reply, result) => {
@@ -932,6 +948,7 @@ async fn run_network_with_output(
                         ..local_media
                     };
                     pending_tracks.clear();
+                    queue_assistance = queue_assist::Assistance::default();
                     failed_audio_sessions.clear();
                     history.clear();
                     seen_messages.clear();
@@ -1139,13 +1156,14 @@ async fn run_network_with_output(
                     let client = http_client.clone();
                     let resolver = local_media.clone();
                     let hint = bilibili::extract_bvid(&input);
+                    let helpers = queue_assistance.helpers(&swarm);
                     let known = music.queue.iter().map(|item| &item.track)
                         .chain(music.playback_state().and_then(|s| s.track.as_ref()))
                         .chain(buffer_coordinator.active().and_then(|op| op.state.track.as_ref()))
                         .filter(|t| t.source_kind == "bilibili" && hint.as_ref() == Some(&t.bvid))
                         .cloned().collect();
                     pending_tracks.push_back(async move {
-                        let lookup = resolver.lookup_song(&client, &input, known);
+                        let lookup = resolver.lookup_song(&client, &input, known, helpers);
                         let result = time::timeout(Duration::from_secs(45), lookup).await
                             .unwrap_or_else(|_| Err(anyhow!("song lookup timed out")));
                         PendingTrack::Online(reply, result)
@@ -1158,6 +1176,7 @@ async fn run_network_with_output(
                 }) => {
                     let client = http_client.clone();
                     let resolver = local_media.clone();
+                    let helpers = queue_assistance.helpers(&swarm);
                     let known = music.queue.iter().map(|item| &item.track)
                         .chain(music.playback_state().and_then(|s| s.track.as_ref()))
                         .chain(buffer_coordinator.active().and_then(|op| op.state.track.as_ref()))
@@ -1169,16 +1188,20 @@ async fn run_network_with_output(
                     pending_tracks.push_back(async move {
                         let track = match known {
                             Some(track) => Ok(track),
-                            None => resolver.resolve(&client, &bvid, part, None).await,
+                            None => resolver.lookup_song(&client, &format!("{bvid}?p={}", part.max(1)), vec![], helpers)
+                                .await.and_then(|lookup| lookup.into_track("bilibili")),
                         };
                         PendingTrack::Import(None, track.map(|t| (t, None)))
                     }.boxed());
                 }
                 Some(NetworkCommand::EnqueueNetease { song }) => {
-                    let client = local_media.no_redirect_http.clone();
+                    let client = http_client.clone();
+                    let resolver = local_media.clone();
+                    let helpers = queue_assistance.helpers(&swarm);
                     send_status(&ui, Event::detail("media.resolving", "Looking up audio on NetEase Music.")).await;
                     pending_tracks.push_back(async move {
-                        let track = netease::resolve_track(&client, &song).await;
+                        let track = resolver.lookup_song(&client, &song, vec![], helpers)
+                            .await.and_then(|lookup| lookup.into_track("netease"));
                         PendingTrack::Import(None, track.map(|t| (t, None)))
                     }.boxed());
                 }
@@ -1991,6 +2014,7 @@ async fn run_network_with_output(
                     peer_names: &mut peer_names,
                     history_request_times: &mut history_request_times,
                     queue_request_times: &mut queue_request_times,
+                    queue_assistance: &mut queue_assistance,
                     sync_announcements: &mut sync_announcements,
                     http_client: &http_client,
                     local_media: &mut local_media,
@@ -2091,6 +2115,7 @@ struct HistoryContext<'a> {
     peer_names: &'a mut HashMap<String, PeerNameClaim>,
     history_request_times: &'a mut HashMap<String, Instant>,
     queue_request_times: &'a mut HashMap<String, Instant>,
+    queue_assistance: &'a mut queue_assist::Assistance,
     sync_announcements: &'a mut SyncAnnouncementState,
     http_client: &'a reqwest::Client,
     local_media: &'a mut LocalMediaResolver,
@@ -3610,6 +3635,45 @@ async fn apply_wire_message(
                     )
                     .await;
                 }
+            }
+            true
+        }
+        WireMessage::QueueLookupRequest {
+            target,
+            nonce,
+            query,
+        } => {
+            if target == ctx.local_peer_id.to_string()
+                && source_peer_id != ctx.local_peer_id
+                && swarm.members().contains(&source_peer_id.to_string())
+            {
+                ctx.queue_assistance.serve(
+                    source_peer_id,
+                    nonce,
+                    query,
+                    ctx.local_media,
+                    ctx.http_client,
+                );
+            }
+            true
+        }
+        WireMessage::QueueLookupResponse {
+            target,
+            nonce,
+            result,
+        } => {
+            if target == ctx.local_peer_id.to_string()
+                && swarm.members().contains(&source_peer_id.to_string())
+                && ctx.queue_assistance.receive(source_peer_id, nonce, result)
+            {
+                send_status(
+                    ui,
+                    Event::detail(
+                        "queue.lookup_assisted",
+                        "A room member supplied the public song details.",
+                    ),
+                )
+                .await;
             }
             true
         }
@@ -8806,6 +8870,132 @@ mod tests {
             events,
             task,
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn queue_input_blocked_listener_uses_room_metadata_and_keeps_ownership() {
+        use crate::core::QueueReply;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn provider(blocked: bool) -> (String, JoinHandle<()>) {
+            let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/details", server.local_addr().unwrap());
+            let task = tokio::spawn(async move {
+                let mut served_video = false;
+                while let Ok((mut socket, _)) = server.accept().await {
+                    let mut data = [0; 4096];
+                    let n = socket.read(&mut data).await.unwrap();
+                    let line = String::from_utf8_lossy(&data[..n]);
+                    let (status, body) = if !blocked && line.starts_with("GET /details?id=42&") {
+                        (
+                            "200 OK",
+                            r#"{"code":200,"songs":[{"id":42,"name":"Song","fee":0,"duration":130000}]}"#,
+                        )
+                    } else if !blocked
+                        && !served_video
+                        && line.starts_with("GET /details?bvid=BV196Ex61ES1 ")
+                    {
+                        served_video = true;
+                        (
+                            "200 OK",
+                            r#"{"code":0,"data":{"title":"Concert","pages":[{"cid":10,"part":"Intro","duration":35},{"cid":11,"part":"Finale","duration":91}]}}"#,
+                        )
+                    } else {
+                        ("412 Precondition Failed", "")
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                }
+            });
+            (url, task)
+        }
+
+        let (mut donor, _, addr) = listen_test_peer("helper", "music", vec![]).await;
+        donor
+            .commands
+            .send(NetworkCommand::Chat("ready".into()))
+            .await
+            .unwrap();
+        wait_for_history_text(&mut donor, "ready").await;
+        let (mut listener, requester, _) = listen_test_peer("blocked", "music", vec![addr]).await;
+        wait_for_history_text(&mut listener, "ready").await;
+        let (local, local_server) = provider(true).await;
+        let (remote, remote_server) = provider(false).await;
+        donor
+            .commands
+            .send(NetworkCommand::TestEnableMixer(Some(remote)))
+            .await
+            .unwrap();
+        listener
+            .commands
+            .send(NetworkCommand::TestEnableMixer(Some(local)))
+            .await
+            .unwrap();
+        let commands = listener.commands.clone();
+        let submit = async |input: &str| {
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            commands
+                .send(NetworkCommand::EnqueueOnline {
+                    room: "music".into(),
+                    input: input.into(),
+                    reply,
+                })
+                .await
+                .unwrap();
+            time::timeout(Duration::from_secs(12), rx)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+        };
+        let QueueReply::ChoosePart { bvid, parts, .. } = submit("BV196Ex61ES1").await else {
+            panic!("missing delegated part picker");
+        };
+        assert_eq!(bvid, "BV196Ex61ES1");
+        assert_eq!(parts[1].title, "Finale");
+        commands.send(NetworkCommand::ShowQueue).await.unwrap();
+        listener
+            .recv_matching(Duration::from_secs(4), |event| match event {
+                UiEvent::Queue(q) => Some(assert!(q.items.is_empty())),
+                _ => None,
+            })
+            .await;
+
+        assert!(matches!(
+            submit("https://music.163.com/#/song?id=42").await,
+            QueueReply::Queued
+        ));
+        assert!(matches!(
+            submit("BV196Ex61ES1?p=2").await,
+            QueueReply::Queued
+        ));
+        for peer in [&mut listener, &mut donor] {
+            let items = peer
+                .recv_matching(Duration::from_secs(12), |event| match event {
+                    UiEvent::Queue(q) if q.items.len() >= 2 => Some(q.items),
+                    _ => None,
+                })
+                .await;
+            assert_eq!(items.len(), 2);
+            assert!(
+                items
+                    .iter()
+                    .all(|i| i.requested_by == requester.to_string())
+            );
+            assert!(netease::valid_shared_track(&items[0].track));
+            assert_eq!(items[0].track.track_id, "netease:42");
+            assert_eq!(items[1].track.track_id, "bilibili:BV196Ex61ES1:2:11");
+            assert_eq!(items[1].track.duration_ms, 91_000);
+            assert!(items[1].track.audio_url.is_empty());
+            assert!(crate::buffered_audio::format_for(&items[1].track).is_some());
+        }
+        donor.abort();
+        listener.abort();
+        local_server.abort();
+        remote_server.abort();
     }
 
     #[tokio::test]
