@@ -229,6 +229,14 @@ Current rules:
   duration. At decoder EOF, a subsecond difference from the whole-second
   Bilibili duration counts as complete for health. The desktop still receives
   the measured cache range.
+- The first accepted readiness vote can fill a missing health report. Each
+  sender sequences its health reports so a slower tree cannot overwrite newer
+  coverage or a real underrun. Older peers omit the sequence and refresh flag.
+  After the scheduled start, a leader below quorum asks for a fresh report
+  during the existing grace period. Ready listeners reply on the ordinary
+  one-second schedule, even if the window is complete. A failed initial ready
+  publication also gets one coalesced retry. The pause journal distinguishes
+  missing, unready, stale and short reports.
 - `PlaybackState` remains the only authoritative room playback state. Buffer
   operations and health messages are short-lived and should be cleared or
   superseded by ready, cancel, timeout, impossible quorum, or session changes.
@@ -294,7 +302,9 @@ The listener signs a request binding the room, provider, canonical track ID and 
 
 The binary `/light-ear/media/2` protocol adds inventory probes and temporary assistance. A probe response uses a small proof-free JSON inventory correlated to the exact connection and outbound request. It reports a contiguous cached range near the requested index, the decoded window, Opus capability and overload. It never counts as verified delivery. `src/media_assist.rs` renews ten-second grants only for current signed members of the same room and locally referenced tracks. Recheck identity, authorization, grant and root before uploading. Off-tree misses cannot trigger forwarding. Temporary peer links stay out of locally advertised forwarding edges and are released on expiry, inactivity or room changes.
 
-`src/delivery.rs` monitors contiguous coverage, its slope, verified bytes, request completion p95, RTT and outstanding bytes per playback operation. It targets twice the representation bitrate during preparation and recovery. Room audio uses 4–16 requests with bounded out-of-order completions. A stalled earliest piece may have one concurrent duplicate. Only the first valid result contributes to useful throughput. After three seconds of shortfall, falling coverage or two seconds without progress, the client can add one path per supplier and up to two extra paths in total. Dials use distinct direct addresses and ranked circuits. Active parallel delivery protects the relay during direct promotion. Retire surplus paths after 30 seconds of spare capacity and a proven alternative, keeping the ten-second handoff grace.
+`src/delivery.rs` monitors contiguous coverage, its slope, verified bytes, request completion p95, RTT and outstanding bytes per playback operation. It targets twice the representation bitrate during preparation and recovery. Room audio uses 4–16 requests with bounded out-of-order completions. For concurrency, p95 can add at most one piece of playback time above RTT. This keeps a slow path's own queued transfers from filling every slot. The decoded buffer target uses the full delay estimate.
+
+A stalled earliest piece may have one concurrent duplicate. Only the first valid result contributes to useful throughput. After three seconds of shortfall, falling coverage or two seconds without progress, the client can add one path per supplier and up to two extra paths in total. Dials use distinct direct addresses and ranked circuits. Active parallel delivery protects the relay during direct promotion. Retire surplus paths after 30 seconds of spare capacity and a proven alternative, keeping the ten-second handoff grace.
 
 After eight seconds of recovery or imminent buffer depletion, a listener with a capable donor can change from PCM to signed Opus for the current Bilibili or NetEase song. Independent one-second segments use 48 kHz stereo, 20 ms frames, 128 kbps CBR, one flush frame and a signed sample delay. The first segment ends on a shared boundary. Trim decoded output exactly to the requested interval. Representation-specific hashes separate providers and PCM from Opus. A bounded disk worker encodes cached PCM only. Opus-derived windows cannot be supplied as PCM or transcoded again. Reuse verified encoded segments under the ordinary disk limit. Imported files keep their original proofs.
 
@@ -361,6 +371,12 @@ matches. If the demuxer cannot seek to the requested target, the current buffer
 operation should fail explicitly instead of silently decoding from an older base
 position. During the active seek operation, local cache and buffering events are
 accepted only when they carry that operation id.
+
+Provider resolution, HTTP decode and peer delivery share the same catch-up
+rules. Ordinary clock advancement preserves the opening decoder. The player
+reports the first decoded samples, then local progress at 150 ms intervals.
+Readiness, a full window before sleep, joining playback and EOF also report
+their actual coverage. These local updates are independent of gossip timing.
 
 ## Frontend Contract
 
@@ -439,7 +455,7 @@ The desktop UI should keep these behaviours:
 - chat composer handles IME composition before Enter submit;
 - chat history remains scrollable and only auto-follows when already near the latest message;
 - peer display names are aliases, not identities;
-- scrubber cache progress shows local decoded/cache progress behind playback progress;
+- `desktop/src/playback.js` matches the local decoded range to the preparing or playing session and track. It retains that range across idle ticks during preparation and across the separate preparation and commit events.
 - volume is local-only.
 
 ## Relay/Rendezvous Server

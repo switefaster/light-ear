@@ -169,6 +169,15 @@ Capture on failure:
 7. With two peers on a fast connection, play a track longer than a minute.
    Watch both cache bars for 40 seconds. After the initial fill, each should
    advance in roughly three-second batches without a room buffering pause.
+8. Start a short song that fits entirely in the decoded window. Delay a peer's
+   readiness so preparation stays visible. Check that the bar appears with
+   the first decoded samples, stays filled at commit and clears on replay.
+   Seek on a longer song and check that the bar moves to the new window.
+9. Join a playing room with slow provider resolution. Check that the listener
+   catches up without repeated decoder restarts. Delay one gossip route near
+   the end of a fully buffered song and verify playback continues. Then starve
+   enough listeners to lose quorum and confirm a genuine shortage still pauses
+   the room after three seconds. Inspect the report counts in the pause log.
 
 Pass signals:
 

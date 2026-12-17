@@ -24,6 +24,7 @@ pub(crate) struct PlaybackHealthStatus {
     pub(crate) status: PlaybackBufferStatusKind,
     pub(crate) buffered_until_ms: Option<u64>,
     updated_at: Instant,
+    sequence: u64,
 }
 
 #[derive(Debug, Default)]
@@ -33,12 +34,22 @@ pub(crate) struct PlaybackHealth {
     published_statuses: HashMap<String, PlaybackHealthStatus>,
     loss_since: Option<Instant>,
     paused_for_loss: bool,
+    last_refresh_request: Option<Instant>,
+    refresh_pending: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PlaybackHealthDecision {
     Stable { healthy: usize, threshold: usize },
     MajorityLost { healthy: usize, threshold: usize },
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct HealthGaps {
+    pub missing: usize,
+    pub not_ready: usize,
+    pub stale_ready: usize,
+    pub short_ready: usize,
 }
 
 impl PlaybackHealth {
@@ -50,22 +61,30 @@ impl PlaybackHealth {
         if self.session_id.as_deref() == Some(session_id) {
             return;
         }
+        self.clear();
         self.session_id = Some(session_id.to_string());
-        self.statuses.clear();
-        self.published_statuses.clear();
-        self.loss_since = None;
-        self.paused_for_loss = false;
     }
 
     pub(crate) fn clear(&mut self) {
-        self.session_id = None;
-        self.statuses.clear();
-        self.published_statuses.clear();
-        self.loss_since = None;
-        self.paused_for_loss = false;
+        *self = Self::default();
     }
 
-    pub(crate) fn mark_status(
+    // A readiness vote can arrive before the first health report. Never let a
+    // delayed vote overwrite a newer playback window or a real underrun.
+    pub(crate) fn seed_ready(&mut self, session_id: &str, peer_id: &str, end: u64, now: Instant) {
+        self.reset_session(session_id);
+        if !self.statuses.contains_key(peer_id) {
+            self.mark_status(
+                session_id,
+                peer_id,
+                PlaybackBufferStatusKind::Ready,
+                Some(end),
+                now,
+            );
+        }
+    }
+
+    fn mark_status(
         &mut self,
         session_id: &str,
         peer_id: &str,
@@ -73,15 +92,71 @@ impl PlaybackHealth {
         buffered_until_ms: Option<u64>,
         now: Instant,
     ) {
+        self.mark_remote_status(
+            session_id,
+            peer_id,
+            status,
+            buffered_until_ms,
+            now,
+            0,
+            false,
+        );
+    }
+
+    pub(crate) fn mark_remote_status(
+        &mut self,
+        session_id: &str,
+        peer_id: &str,
+        status: PlaybackBufferStatusKind,
+        buffered_until_ms: Option<u64>,
+        now: Instant,
+        sequence: u64,
+        request_refresh: bool,
+    ) {
         self.reset_session(session_id);
+        // The two gossip trees can deliver consecutive reports in either order.
+        // A newer report may legitimately shrink the window after a seek.
+        if self
+            .statuses
+            .get(peer_id)
+            .is_some_and(|old| old.sequence != 0 && sequence <= old.sequence)
+        {
+            return;
+        }
+        self.refresh_pending |= request_refresh;
         self.statuses.insert(
             peer_id.to_string(),
             PlaybackHealthStatus {
                 status,
                 buffered_until_ms,
                 updated_at: now,
+                sequence,
             },
         );
+    }
+
+    /// Ask for current windows during the existing grace period. Never extend
+    /// the deadline while waiting for a reply or poll a healthy room.
+    pub(crate) fn take_refresh_request(
+        &mut self,
+        local: &str,
+        now: Instant,
+    ) -> Option<PlaybackHealthStatus> {
+        self.loss_since?;
+        if self.paused_for_loss
+            || self
+                .last_refresh_request
+                .is_some_and(|at| now.saturating_duration_since(at) < LOSS_GRACE)
+        {
+            return None;
+        }
+        let local = self.statuses.get(local)?.clone();
+        self.last_refresh_request = Some(now);
+        Some(local)
+    }
+
+    pub(crate) fn retry_ready(&mut self) {
+        self.refresh_pending = true;
     }
 
     pub(crate) fn mark_local_status_for_publish(
@@ -98,6 +173,7 @@ impl PlaybackHealth {
             status,
             buffered_until_ms,
             updated_at: now,
+            sequence: 0,
         };
         let should_publish = self.published_statuses.get(peer_id).is_none_or(|previous| {
             let interval_elapsed =
@@ -112,6 +188,7 @@ impl PlaybackHealth {
 
         self.statuses.insert(peer_id.to_string(), next.clone());
         if should_publish {
+            self.refresh_pending = false;
             self.published_statuses.insert(peer_id.to_string(), next);
         }
         should_publish
@@ -132,14 +209,39 @@ impl PlaybackHealth {
         let sent = self.published_statuses.get_mut(peer_id)?;
         let until = latest.buffered_until_ms?;
         if latest.status != PlaybackBufferStatusKind::Ready
-            || until <= sent.buffered_until_ms?
+            || (!self.refresh_pending && until <= sent.buffered_until_ms?)
             || now.saturating_duration_since(sent.updated_at) < PUBLISH_MIN_INTERVAL
         {
             return None;
         }
+        self.refresh_pending = false;
         sent.buffered_until_ms = Some(until);
         sent.updated_at = now;
         Some(until)
+    }
+
+    // Only collected on a pause. Classify each missing vote once without
+    // recording individual listener identities or an audio timeline.
+    pub(crate) fn gaps(
+        &self,
+        expected: &HashSet<String>,
+        position_ms: u64,
+        duration_ms: u64,
+        now: Instant,
+    ) -> HealthGaps {
+        let mut gaps = HealthGaps::default();
+        for id in expected {
+            match self.statuses.get(id) {
+                None => gaps.missing += 1,
+                Some(s) if s.status != PlaybackBufferStatusKind::Ready => gaps.not_ready += 1,
+                Some(s) if s.is_healthy(position_ms, duration_ms, now) => {}
+                Some(s) if now.saturating_duration_since(s.updated_at) > STALE_AFTER => {
+                    gaps.stale_ready += 1
+                }
+                Some(_) => gaps.short_ready += 1,
+            }
+        }
+        gaps
     }
 
     pub(crate) fn evaluate(
@@ -199,6 +301,134 @@ mod tests {
 
     fn peers<const N: usize>(ids: [&str; N]) -> HashSet<String> {
         ids.into_iter().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn legacy_health_reports_have_no_order_or_refresh_request() {
+        use crate::core::WireMessage;
+        let report: WireMessage = serde_json::from_str(
+            r#"{"type":"playback_buffer_health","session_id":"s","peer_id":"p","status":"ready","buffered_until_ms":12000,"nonce":9}"#
+        ).unwrap();
+        assert!(matches!(
+            report,
+            WireMessage::PlaybackBufferHealth {
+                sequence: 0,
+                request_refresh: false,
+                buffered_until_ms: Some(12_000),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn reports_on_slower_tree_cannot_undo_eof_or_a_newer_underrun() {
+        use PlaybackBufferStatusKind::{Buffering, Ready};
+        let now = Instant::now();
+        let mut health = PlaybackHealth::new();
+        let members = peers(["remote"]);
+        let end = 120_000;
+        health.seed_ready("s", "remote", 12_000, now);
+        health.mark_remote_status("s", "remote", Ready, Some(end), now, 10, false);
+        health.mark_remote_status("s", "remote", Ready, Some(110_000), now, 9, false);
+        health.mark_remote_status("s", "remote", Buffering, None, now, 8, false);
+        let tail = now + Duration::from_secs(20);
+        assert_eq!(
+            health.evaluate("s", &members, 112_000, end, tail),
+            PlaybackHealthDecision::Stable {
+                healthy: 1,
+                threshold: 1
+            }
+        );
+        health.mark_remote_status("s", "remote", Buffering, None, tail, 11, false);
+        health.mark_remote_status("s", "remote", Ready, Some(end), tail, 10, false);
+        health.seed_ready("s", "remote", end, tail);
+        health.evaluate("s", &members, 112_000, end, tail);
+        assert_eq!(
+            health.evaluate("s", &members, 115_000, end, tail + LOSS_GRACE),
+            PlaybackHealthDecision::MajorityLost {
+                healthy: 0,
+                threshold: 1
+            }
+        );
+    }
+
+    #[test]
+    fn missing_final_report_can_be_recovered_inside_the_original_grace() {
+        use PlaybackBufferStatusKind::Ready;
+        let mut leader = PlaybackHealth::new();
+        let mut listener = PlaybackHealth::new();
+        let members = peers(["leader", "listener"]);
+        let now = Instant::now();
+        let end = 120_000;
+        leader.mark_local_status_for_publish("s", "leader", Ready, Some(end), now, true);
+        leader.seed_ready("s", "listener", 110_000, now);
+        // Final progress was sent, but the leader missed the packet.
+        assert!(listener.mark_local_status_for_publish(
+            "s",
+            "listener",
+            Ready,
+            Some(end),
+            now,
+            true
+        ));
+        let tail = now + Duration::from_secs(10);
+        assert_eq!(listener.take_pending_ready("s", "listener", tail), None);
+        assert!(leader.take_refresh_request("leader", tail).is_none());
+        assert_eq!(
+            leader.evaluate("s", &members, 108_000, end, tail),
+            PlaybackHealthDecision::Stable {
+                healthy: 1,
+                threshold: 2
+            }
+        );
+        assert_eq!(leader.gaps(&members, 108_000, end, tail).stale_ready, 1);
+        let local = leader.take_refresh_request("leader", tail).unwrap();
+        assert!(
+            leader
+                .take_refresh_request("leader", tail + PUBLISH_MIN_INTERVAL)
+                .is_none()
+        );
+        listener.mark_remote_status(
+            "s",
+            "leader",
+            local.status,
+            local.buffered_until_ms,
+            tail,
+            42,
+            true,
+        );
+        let reply = listener.take_pending_ready("s", "listener", tail);
+        assert_eq!(reply, Some(end));
+        assert_eq!(
+            listener.take_pending_ready("s", "listener", tail + PUBLISH_MIN_INTERVAL),
+            None
+        );
+        leader.mark_remote_status("s", "listener", Ready, reply, tail, 2, false);
+        assert_eq!(
+            leader.evaluate("s", &members, 111_000, end, tail + LOSS_GRACE),
+            PlaybackHealthDecision::Stable {
+                healthy: 2,
+                threshold: 2
+            }
+        );
+    }
+
+    #[test]
+    fn unsuccessful_publish_gets_one_rate_limited_retry() {
+        use PlaybackBufferStatusKind::Ready;
+        let now = Instant::now();
+        let mut health = PlaybackHealth::new();
+        health.mark_local_status_for_publish("s", "local", Ready, Some(24_000), now, true);
+        health.retry_ready();
+        assert_eq!(health.take_pending_ready("s", "local", now), None);
+        assert_eq!(
+            health.take_pending_ready("s", "local", now + PUBLISH_MIN_INTERVAL),
+            Some(24_000)
+        );
+        assert_eq!(
+            health.take_pending_ready("s", "local", now + LOSS_GRACE),
+            None
+        );
     }
 
     #[test]

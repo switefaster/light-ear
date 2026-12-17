@@ -143,6 +143,8 @@ mod tests {
     #[test]
     fn progress_tracks_seeks_pause_and_idle() {
         let mut view = PlaybackView {
+            session_id: "session".into(),
+            track_id: "track".into(),
             title: "song".into(),
             leader_peer_id: "peer".into(),
             position_ms: 45_000,

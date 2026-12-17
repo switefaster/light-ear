@@ -120,6 +120,8 @@ pub struct VoteProposal {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlaybackView {
+    pub session_id: String,
+    pub track_id: String,
     pub title: String,
     pub playing: bool,
     pub position_ms: u64,
@@ -432,6 +434,10 @@ pub enum WireMessage {
         peer_id: String,
         status: PlaybackBufferStatusKind,
         buffered_until_ms: Option<u64>,
+        #[serde(default)]
+        sequence: u64,
+        #[serde(default)]
+        request_refresh: bool,
         #[serde(default)]
         nonce: u64,
     },

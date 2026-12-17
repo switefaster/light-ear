@@ -336,8 +336,7 @@ pub(super) fn receive(
                 return Ok(());
             }
             progress.pcm.push_samples(&samples);
-            progress.update();
-            throttle_streaming_decode(progress.pcm, position, duration, token);
+            throttle_streaming_decode(progress, position, token);
             deadline = tokio::time::Instant::now() + Duration::from_secs(90);
         }
         Ok(())
@@ -412,6 +411,47 @@ mod tests {
             assert!(donor.read(&d, 179000, &key).is_none());
             assert!(donor.read(&original, 179000, &key).is_none());
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn provider_opening_survives_clock_ticks_and_reports_the_join_window() {
+        let mut player = AudioPlayer::test_mixer();
+        player
+            .prepare_resolved_stream(
+                &reqwest::Client::new(),
+                None,
+                "late-join".into(),
+                track(),
+                51_000,
+                None,
+                std::future::pending(),
+            )
+            .unwrap();
+        let pcm = player.streaming.as_ref().unwrap().pcm.clone();
+        for tick in 1..=35 {
+            player.seek(51_000 + tick * 100, true, 0).unwrap();
+            assert!(Arc::ptr_eq(
+                &pcm.inner,
+                &player.streaming.as_ref().unwrap().pcm.inner
+            ));
+        }
+        assert!(!player.is_playing());
+        assert_eq!(
+            player.drain_events().iter().filter(|e| matches!(e,
+                AudioPlayerEvent::Cache { view, .. } if view.status == PlaybackCacheStatus::Buffering
+            )).count(),
+            1
+        );
+        pcm.set_spec(NonZeroU16::new(1).unwrap(), NonZeroU32::new(8_000).unwrap())
+            .unwrap();
+        pcm.push_samples(&vec![0.; 16 * 8_000]);
+        player.seek(55_000, true, 0).unwrap();
+        assert!(player.is_playing());
+        assert_eq!(player.position_ms(0), 55_000);
+        assert!(matches!(player.drain_events().last(),
+            Some(AudioPlayerEvent::Cache { view, .. })
+            if view.status == PlaybackCacheStatus::Ready && view.buffered_until_ms == 67_000));
+        player.stop();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -33,6 +33,7 @@ import {
 import "./styles.css";
 import { roomActivity, showFeedback, updateMembership, updateNames, updateQueue } from "./activity.js";
 import { deliveryLabel } from "./topology.js";
+import { updatePlayback, visibleCache, cacheRangeForPlayback } from "./playback.js";
 import { clipboardSong, filterParts, partInput } from "./queueInput.js";
 import TopologyDialog from "./TopologyDialog.jsx";
 import StatusLog from "./StatusLog.jsx";
@@ -543,9 +544,8 @@ function RoomConsole({ room, setRoom, callCommand, onOpenSettings, onOpenPeers, 
   const progress = playback
     ? Math.min(100, Math.max(0, (playback.position_ms / Math.max(playback.duration_ms || 0, 1)) * 100))
     : 0;
-  const cacheRange = playback && room.playbackCache?.track_id
-    ? cacheRangeForPlayback(room.playbackCache, playback.duration_ms)
-    : null;
+  const cache = visibleCache(room);
+  const cacheRange = cacheRangeForPlayback(cache);
 
   async function sendChat(event) {
     event.preventDefault();
@@ -670,7 +670,7 @@ function RoomConsole({ room, setRoom, callCommand, onOpenSettings, onOpenPeers, 
       <PlayerDock
         playback={playback}
         media={room.mediaMetrics}
-        cache={room.playbackCache}
+        cache={cache}
         buffer={room.playbackBuffer}
         progress={progress}
         cacheRange={cacheRange}
@@ -914,7 +914,7 @@ function PlayerDock({
         />
         <div className="time-row">
           <span>{formatMs(playback?.position_ms)}</span>
-          <span>{formatMs(playback?.duration_ms)}</span>
+          <span>{formatMs(cache?.duration_ms ?? playback?.duration_ms)}</span>
         </div>
       </div>
 
@@ -1689,11 +1689,9 @@ function applyBackendEvent(current, event) {
     case "history":
       return { ...current, messages: event.payload };
     case "playback":
-      return { ...current, playback: event.payload, playbackCache: event.payload ? current.playbackCache : null };
     case "playback_cache":
-      return { ...current, playbackCache: event.payload };
     case "playback_buffer":
-      return { ...current, playbackBuffer: event.payload, reservedItem: event.payload?.queue_item_id ?? current.reservedItem };
+      return updatePlayback(current, event);
     case "queue":
       return updateQueue(current, event);
     case "vote":
@@ -1742,23 +1740,6 @@ function lines(value) {
 function formatMs(value) {
   const seconds = Math.floor((value || 0) / 1000);
   return `${String(Math.floor(seconds / 60)).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`;
-}
-
-function cacheRangeForPlayback(cache, durationMs) {
-  const duration = Number(durationMs) || 0;
-  if (!cache || duration <= 0 || cache.status === "failed") return null;
-
-  const fromMs = Math.max(0, Number(cache.buffered_from_ms ?? 0) || 0);
-  const untilMs = Math.max(fromMs, Number(cache.buffered_until_ms ?? 0) || 0);
-  const start = clampPercent((fromMs / duration) * 100);
-  const end = clampPercent((untilMs / duration) * 100);
-  if (end <= start) return null;
-  return { start, width: end - start };
-}
-
-function clampPercent(value) {
-  if (!Number.isFinite(value)) return 0;
-  return Math.min(100, Math.max(0, value));
 }
 
 function formatBufferKind(value) {
@@ -2023,6 +2004,8 @@ function previewPeerNames() {
 
 function previewPlayback() {
   return {
+    session_id: "preview",
+    track_id: "preview-track",
     title: "Bilibili session warmup",
     playing: true,
     position_ms: 83_000,

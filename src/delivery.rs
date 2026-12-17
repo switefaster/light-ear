@@ -191,13 +191,24 @@ impl Controller {
         } else {
             1
         };
-        let bytes = self.demand.saturating_mul(delay).saturating_mul(target) / 1000;
         let size = self
             .descriptor
             .as_ref()
             .and_then(|d| d.piece_len(0))
             .unwrap_or(48000)
             .max(1);
+        // Completion time includes serialization behind our own outstanding
+        // requests. Feeding the entire queue delay back into the pipeline can
+        // pin all 16 slots to one slow circuit as another comes online. Allow
+        // one piece of playback time above RTT for processing and jitter.
+        // The decoded buffer still accounts for the full observed delay.
+        let piece_ms = size.saturating_mul(1000).div_ceil(self.demand.max(1));
+        let pipeline_delay = delay.min(self.rtt_ms.saturating_add(piece_ms));
+        let bytes = self
+            .demand
+            .saturating_mul(pipeline_delay)
+            .saturating_mul(target)
+            / 1000;
         Policy {
             root: self
                 .descriptor
@@ -237,6 +248,26 @@ mod tests {
         c.update(now + Duration::from_secs(11), false, 1200, 0);
         assert!(!c.assist && c.shortfall.is_none());
     }
+    #[test]
+    fn a_slow_queue_does_not_consume_the_entire_pipeline() {
+        let mut c = Controller {
+            demand: 192_000,
+            rtt_ms: 60,
+            p95_ms: 1_600,
+            assist: true,
+            ..Default::default()
+        };
+        let first = c.policy();
+        // Even if four 48 kB replies are serialized over a 1 Mbps path,
+        // leave room to schedule the next pieces on an additional route.
+        assert_eq!(first.concurrency, 5);
+        c.p95_ms = 6_000;
+        assert_eq!(c.policy().concurrency, first.concurrency);
+        assert!(c.policy().extra_ms > first.extra_ms);
+        c.rtt_ms = 1_500;
+        assert_eq!(c.policy().concurrency, 16);
+    }
+
     #[test]
     fn imminent_exhaustion_shortens_recovery_but_a_full_buffer_is_idle() {
         let t = Instant::now();

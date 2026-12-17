@@ -781,7 +781,7 @@ h2 {
   height: 8px;
   border-radius: 999px;
   background: linear-gradient(90deg, var(--green), var(--cyan), var(--amber));
-  transition: width 120ms ease;
+  transition: width 120ms linear;
 }
 
 .scrubber-cache {
@@ -791,8 +791,8 @@ h2 {
   width: 0%;
   height: 8px;
   border-radius: 999px;
-  background: rgba(44, 119, 174, 0.22);
-  transition: left 180ms ease, width 180ms ease;
+  background: rgba(44, 119, 174, 0.34);
+  transition: left 220ms linear, width 220ms linear;
 }
 
 .scrubber-thumb {
@@ -805,7 +805,7 @@ h2 {
   background: var(--green-dark);
   box-shadow: 0 5px 12px rgba(23, 103, 73, 0.28);
   transform: translateX(-50%);
-  transition: left 120ms ease, transform 120ms ease;
+  transition: left 120ms linear, transform 120ms ease;
 }
 
 .scrubber:hover .scrubber-thumb,
@@ -819,6 +819,10 @@ h2 {
 
 .scrubber.disabled {
   cursor: not-allowed;
+}
+
+.scrubber.disabled .scrubber-thumb,
+.scrubber.disabled::before {
   opacity: 0.5;
 }
 

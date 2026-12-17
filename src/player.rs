@@ -826,10 +826,11 @@ impl AudioPlayer {
             let previous_target = streaming.position_ms.swap(position_ms, Ordering::Relaxed);
             let ready =
                 stream_pcm_ready_for_position(&streaming.pcm, position_ms, streaming.duration_ms);
-            // A follower catching up after quorum commit receives a moving clock target
-            // every tick. Let the same decoder reach it while its timeline advances.
-            let catching_up = !self.playing
-                && (streaming.track.local_audio.is_some() || streaming.bytes.peer_stream())
+            let already_waiting = streaming.catchup.last.is_some();
+            // The room clock moves even while resolving a provider URL. Restarting
+            // on each tick can cancel the decoder before its first packet arrives.
+            let catching_up = !ready
+                && !self.playing
                 && position_ms >= streaming.pcm.base_position_ms()
                 && position_ms <= previous_target.saturating_add(media_cache::READY_WINDOW_MS)
                 && !streaming.catchup.stranded(
@@ -849,6 +850,11 @@ impl AudioPlayer {
             self.position_ms = position_ms;
             if ready {
                 return self.restart_streaming(position_ms, playing);
+            }
+            if catching_up && already_waiting {
+                // The clock advanced. The decoder reports changes to the actual
+                // window, so another Buffering event would only obscure them.
+                return Ok(());
             }
             if let Some(sink) = self.sink.take() {
                 sink.stop();
@@ -1087,6 +1093,25 @@ impl AudioPlayer {
         }
 
         self.sink = Some(sink);
+        // Joining a moving room can be the last status change before a full
+        // decoder sleeps. Replace the last Buffering event with the actual window.
+        if !self.playing && playing {
+            let (buffered_from_ms, buffered_until_ms) =
+                stream_pcm_cache_window(&streaming.pcm, streaming.duration_ms);
+            let _ = self.event_tx.send(AudioPlayerEvent::Cache {
+                operation_id: streaming.decoder_operation.clone(),
+                decoder_finished: streaming.pcm.is_complete(),
+                view: PlaybackCacheView {
+                    session_id: streaming.session_id.clone(),
+                    track_id: streaming.track_id.clone(),
+                    status: PlaybackCacheStatus::Ready,
+                    buffered_from_ms,
+                    buffered_until_ms,
+                    duration_ms: streaming.duration_ms,
+                    error: None,
+                },
+            });
+        }
         self.track_id = Some(streaming.track_id.clone());
         self.session_id = Some(streaming.session_id.clone());
         self.position_ms = position_ms;
@@ -1494,13 +1519,14 @@ fn stream_pcm_cache_window(pcm: &SharedPcm, duration_ms: u64) -> (u64, u64) {
 }
 
 fn should_emit_stream_cache_event(
-    buffered_until_ms: u64,
-    last_cache_event_ms: u64,
-    ready_sent: bool,
-    ready_until_ms: u64,
+    last: Option<Instant>,
+    now: Instant,
+    became_ready: bool,
+    window_full: bool,
 ) -> bool {
-    buffered_until_ms >= last_cache_event_ms.saturating_add(1000)
-        || (!ready_sent && buffered_until_ms >= ready_until_ms)
+    became_ready
+        || window_full
+        || last.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_millis(150))
 }
 
 fn stream_byte_offset_for_position(position_ms: u64, duration_ms: u64, total_bytes: u64) -> u64 {
@@ -3267,11 +3293,12 @@ fn decode_window_full(
 }
 
 fn throttle_streaming_decode(
-    pcm: &SharedPcm,
+    progress: &mut DecodeProgress<'_>,
     playback_position: &AtomicU64,
-    duration_ms: u64,
     decoder_token: &DecodeToken,
 ) {
+    let pcm = progress.pcm;
+    let duration_ms = progress.track.duration_ms;
     let mut full = false;
     loop {
         if decoder_token.is_canceled() {
@@ -3282,13 +3309,17 @@ fn throttle_streaming_decode(
         pcm.trim_before(current_position_ms, STREAM_PCM_RETAIN_BEHIND_MS);
         let buffered_until_ms = pcm.buffered_until_ms().min(duration_ms);
         let extra = pcm.inner.0.lock().unwrap().extra_ms;
-        if !decode_window_full(
+        let should_wait = decode_window_full(
             current_position_ms,
             buffered_until_ms,
             duration_ms,
             extra,
             full,
-        ) {
+        );
+        if !full {
+            progress.update(should_wait);
+        }
+        if !should_wait {
             return;
         }
 
@@ -3418,7 +3449,7 @@ fn decode_streaming_audio_inner(
         operation: operation_id.as_deref(),
         target: position_ms,
         ready: false,
-        last_cache_ms: 0,
+        last_cache_at: None,
     };
     if let Some(source) = bytes.peer_input(&decoder_token)? {
         return room_audio::receive(&source, &mut progress, &decoder_token, &playback_position);
@@ -3542,22 +3573,8 @@ fn decode_streaming_audio_inner(
                     0
                 };
                 pcm.push_samples(&packet_samples[skip..]);
-                pcm.trim_before(
-                    playback_position
-                        .load(Ordering::Relaxed)
-                        .min(track.duration_ms),
-                    STREAM_PCM_RETAIN_BEHIND_MS,
-                );
                 decode_errors = 0;
-
-                progress.update();
-
-                throttle_streaming_decode(
-                    &pcm,
-                    &playback_position,
-                    track.duration_ms,
-                    &decoder_token,
-                );
+                throttle_streaming_decode(&mut progress, &playback_position, &decoder_token);
             }
             Err(SymphoniaError::DecodeError(err)) => {
                 decode_errors += 1;
@@ -3595,7 +3612,7 @@ struct DecodeProgress<'a> {
     operation: Option<&'a str>,
     target: u64,
     ready: bool,
-    last_cache_ms: u64,
+    last_cache_at: Option<Instant>,
 }
 impl DecodeProgress<'_> {
     fn ready_until(&self) -> u64 {
@@ -3603,11 +3620,17 @@ impl DecodeProgress<'_> {
             .saturating_add(media_cache::READY_WINDOW_MS)
             .min(self.track.duration_ms)
     }
-    fn update(&mut self) {
+    fn update(&mut self, window_full: bool) {
         let (start, end) = stream_pcm_cache_window(self.pcm, self.track.duration_ms);
-        if should_emit_stream_cache_event(end, self.last_cache_ms, self.ready, self.ready_until()) {
-            self.last_cache_ms = end;
-            if !self.ready && end >= self.ready_until() {
+        let became_ready = !self.ready && end >= self.ready_until();
+        let now = Instant::now();
+        // Pace local progress by wall time. A fast refill still reports its
+        // exact end before sleeping, and a slow start shows the first samples.
+        if end > start
+            && should_emit_stream_cache_event(self.last_cache_at, now, became_ready, window_full)
+        {
+            self.last_cache_at = Some(now);
+            if became_ready {
                 self.mark_ready(end);
             }
             self.report_window(start, end, false);
@@ -4380,13 +4403,22 @@ pub(crate) mod tests {
 
     #[test]
     fn stream_cache_event_is_not_packet_hot_after_ready() {
-        assert!(should_emit_stream_cache_event(
-            12_000, 11_500, false, 12_000
-        ));
+        let now = Instant::now();
+        assert!(should_emit_stream_cache_event(None, now, false, false));
         assert!(!should_emit_stream_cache_event(
-            12_100, 12_000, true, 12_000
+            Some(now),
+            now,
+            false,
+            false
         ));
-        assert!(should_emit_stream_cache_event(13_000, 12_000, true, 12_000));
+        assert!(should_emit_stream_cache_event(Some(now), now, true, false));
+        assert!(should_emit_stream_cache_event(Some(now), now, false, true));
+        assert!(should_emit_stream_cache_event(
+            Some(now),
+            now + Duration::from_millis(150),
+            false,
+            false
+        ));
     }
 
     #[cfg(not(feature = "fdk-aac-decoder"))]

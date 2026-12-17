@@ -54,7 +54,7 @@ boundaries:
   concurrent starts and restart behavior. Both CI workflows run these tests.
 - `cargo check --manifest-path src-tauri\Cargo.toml`
 - `npm.cmd run build`
-- `node --test desktop/src/queueInput.test.js desktop/src/activity.test.js desktop/src/topology.test.js` for queue entry, room notices, local traffic display and accounting.
+- `node --test desktop/src/*.test.js` for queue entry, room notices, playback cache transitions, local traffic display and accounting.
 - `cargo test --lib --locked queue_input` for URL parsing, short-link redirects, Bilibili parts and cancellation on room changes.
 - `cargo test --locked --manifest-path src-tauri/Cargo.toml` for native desktop checks including vote notification deduplication.
 - `cargo test --lib --locked two_one_mbps_circuits_sustain_full_quality_together` and `cargo test --lib --locked slow_listener_uses_signed_opus_without_restarting_the_room` exercise shaped routes and the signed fallback. Both desktop builds need CMake, a native compiler and the bundled Opus notices.
@@ -97,7 +97,7 @@ Keep their real libp2p transports and run the full suite with both decoder confi
 - For Bilibili and NetEase Music, a failed lookup, opening download or initial decode can switch once to signed slices of already-decoded room audio before readiness. Retire both opening workers and discard partial PCM on a decoder switch. Preserve the operation ID and deadline. `src/buffered_audio.rs` binds each provider's format to its canonical track ID and `src/player/room_audio.rs` reads and serves the playback window. Serving a request must never seek the donor or trigger an upstream download. Keep room membership, track identity and signatures checked before admitting peer audio.
 - Keep the media v1 wire compatible. Only v2 negotiates inventory, temporary leases and Opus. Bind grants to an authenticated connection, a current signed room membership and a referenced track. Off-tree peers can only supply existing content. Exclude additional media-only links from forwarding edges and retain useful parallel circuits during direct promotion.
 - A struggling listener may switch from PCM to separately signed stereo Opus on Bilibili or NetEase only. Keep the same session, operation and deadline. Never supply decoded Opus as original PCM or transcode it again. Package `docs/licenses/OPUS-NOTICE.txt` with the desktop app.
-- Preserve the 12-second readiness window, majority timing and 90-second preparation bound. Clock snapshots and periodic sync share a catch-up path. Retain a progressing decoder and cancel obsolete demand on real seeks. Keep the adaptive room-audio pipeline between 4 and 16 requests.
+- Preserve the 12-second readiness window, majority timing and 90-second preparation bound. Clock snapshots and periodic sync share a catch-up path, including while resolving provider URLs. Retain a progressing decoder and cancel obsolete demand on real seeks. Keep the adaptive room-audio pipeline between 4 and 16 requests. Bound the contribution of queued completion time to concurrency so new paths can share the work.
 - Probe local file contents before choosing the descriptor format and seek index.
   The filename supplies the display title only. Bind each supported codec to its container.
 - For MP3 preparation, start at the signed audio-frame cue and overlap at most four required pieces in the decoded readiness window. A delayed pre-seek playback snapshot must preserve the follower's active decoder and its operation ID.
@@ -203,9 +203,15 @@ Keep their real libp2p transports and run the full suite with both decoder confi
   Cap both the low watermark and the extra margin for stale reports at track
   end. Publish final ready coverage once even if the last progress update was
   recent. Keep the UI cache range sample-accurate.
+  Order health reports by sender and session across both trees. Sequence zero
+  is the legacy format. Only the current leader can request fresh coverage
+  during the grace period. Keep retries and replies rate-limited and preserve
+  the original pause deadline.
 - Cache progress is local UI state. `PlaybackCache` is sent to the desktop to
   render local cached/decoded progress and must not be mirrored into
-  `PlaybackState`.
+  `PlaybackState`. Match the session and track in `desktop/src/playback.js`
+  during preparation and playback. Preserve the range across quorum commit
+  and report the full decoded window before the decoder sleeps.
 - Queue lookahead is local to each listener. Keep one speculative request sequence
   active across the next two items and at most one 2 MiB opening per item. Give
   active playback and seeks priority. Only normal session-scoped decoding can

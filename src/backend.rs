@@ -4338,6 +4338,13 @@ async fn apply_wire_message(
                 error,
                 Instant::now(),
             );
+            if matches!(status_outcome, BufferStatusOutcome::Accepted(_))
+                && peer_status.status == PlaybackBufferStatusKind::Ready
+                && let Some(end) = buffered_until_ms
+            {
+                ctx.playback_health
+                    .seed_ready(&session_id, &peer_id, end, Instant::now());
+            }
             let is_local_leader = ctx.buffer_coordinator.active().is_some_and(|operation| {
                 operation.state.leader_peer_id == ctx.local_peer_id.to_string()
             });
@@ -4404,6 +4411,8 @@ async fn apply_wire_message(
             peer_id,
             status,
             buffered_until_ms,
+            sequence,
+            request_refresh,
             ..
         } => {
             // A late report from the previous song must not clear current health.
@@ -4412,13 +4421,15 @@ async fn apply_wire_message(
                 .active()
                 .map(|op| &op.state)
                 .or_else(|| ctx.music.playback_state());
-            if current.is_some_and(|state| state.session_id == session_id) {
-                ctx.playback_health.mark_status(
+            if let Some(state) = current.filter(|state| state.session_id == session_id) {
+                ctx.playback_health.mark_remote_status(
                     &session_id,
                     &peer_id,
                     status,
                     buffered_until_ms,
                     Instant::now(),
+                    sequence,
+                    request_refresh && state.leader_peer_id == peer_id && state.playing,
                 );
             }
             true
@@ -5390,7 +5401,6 @@ async fn handle_audio_player_events(
                             playback_health,
                             swarm,
                             topic,
-                            targets,
                             local_peer_id,
                             &session_id,
                             PlaybackBufferStatusKind::Ready,
@@ -5459,7 +5469,6 @@ async fn handle_audio_player_events(
                             playback_health,
                             swarm,
                             topic,
-                            targets,
                             local_peer_id,
                             &session_id,
                             PlaybackBufferStatusKind::Ready,
@@ -5484,7 +5493,6 @@ async fn handle_audio_player_events(
                         playback_health,
                         swarm,
                         topic,
-                        targets,
                         local_peer_id,
                         &session_id,
                         PlaybackBufferStatusKind::Ready,
@@ -5531,7 +5539,6 @@ async fn handle_audio_player_events(
                     playback_health,
                     swarm,
                     topic,
-                    targets,
                     local_peer_id,
                     &view.session_id,
                     status,
@@ -5571,7 +5578,6 @@ async fn handle_audio_player_events(
                     playback_health,
                     swarm,
                     topic,
-                    targets,
                     local_peer_id,
                     &session_id,
                     PlaybackBufferStatusKind::Buffering,
@@ -5647,7 +5653,6 @@ async fn handle_audio_player_events(
                     playback_health,
                     swarm,
                     topic,
-                    targets,
                     local_peer_id,
                     &session_id,
                     PlaybackBufferStatusKind::Failed,
@@ -5970,7 +5975,9 @@ fn active_buffer_operation_matches(
 
 fn should_sync_player_to_playback_state(buffer: &BufferCoordinator, state: &PlaybackState) -> bool {
     let Some(track) = state.track.as_ref() else {
-        return true;
+        // The previous idle state is still authoritative while a start prepares.
+        // It must not overwrite the new decoder's local view on every clock tick.
+        return !buffer.is_active();
     };
 
     !buffer.active().is_some_and(|operation| {
@@ -6035,29 +6042,36 @@ async fn maybe_pause_for_buffer_health_loss(
         let _ = publish_playback_buffer_health(
             swarm,
             topic,
-            targets,
             &current.session_id,
             local_peer_id,
             PlaybackBufferStatusKind::Ready,
             Some(until),
+            false,
         );
     }
     if current.leader_peer_id != local_id {
         return Ok(());
     }
-    let position_ms = playback_position_ms(&current, current_timestamp_micros());
+    let now = current_timestamp_micros();
+    if now < current.anchor_time_micros {
+        return Ok(());
+    }
+    let position_ms = playback_position_ms(&current, now);
     if position_ms >= track.duration_ms {
         return Ok(()); // Let the normal track-finished transition advance the queue.
     }
     let expected = playback_members(swarm, rendezvous_nodes);
+    let evaluated_at = Instant::now();
     match playback_health.evaluate(
         &current.session_id,
         &expected,
         position_ms,
         track.duration_ms,
-        Instant::now(),
+        evaluated_at,
     ) {
         PlaybackHealthDecision::MajorityLost { healthy, threshold } => {
+            let gaps =
+                playback_health.gaps(&expected, position_ms, track.duration_ms, evaluated_at);
             let Some(item) = queue_item_from_playback_state(&current) else {
                 return Ok(());
             };
@@ -6077,6 +6091,10 @@ async fn maybe_pause_for_buffer_health_loss(
                     .reference("session",&current.session_id)
                     .field("healthy",healthy)
                     .field("required",threshold)
+                    .field("missing_reports",gaps.missing)
+                    .field("not_ready_reports",gaps.not_ready)
+                    .field("stale_ready_reports",gaps.stale_ready)
+                    .field("short_ready_reports",gaps.short_ready)
                     .field("position_ms",position_ms)
                     .field("low_watermark_ms",media_cache::LOW_WATERMARK_MS.min(track.duration_ms.saturating_sub(position_ms))),
             )
@@ -6098,6 +6116,21 @@ async fn maybe_pause_for_buffer_health_loss(
                 ui,
             )
             .await?;
+        }
+        PlaybackHealthDecision::Stable { healthy, threshold }
+            if healthy < threshold && expected.len() > 1 =>
+        {
+            if let Some(local) = playback_health.take_refresh_request(&local_id, evaluated_at) {
+                let _ = publish_playback_buffer_health(
+                    swarm,
+                    topic,
+                    &current.session_id,
+                    local_peer_id,
+                    local.status,
+                    local.buffered_until_ms,
+                    true,
+                );
+            }
         }
         PlaybackHealthDecision::Stable { .. } => {}
     }
@@ -7806,7 +7839,6 @@ fn publish_local_buffer_health(
     playback_health: &mut PlaybackHealth,
     swarm: &mut Network,
     topic: &gossipsub::IdentTopic,
-    targets: &PublishTargets<'_>,
     local_peer_id: PeerId,
     session_id: &str,
     status: PlaybackBufferStatusKind,
@@ -7824,35 +7856,43 @@ fn publish_local_buffer_health(
     if !should_publish {
         return Ok(());
     }
-    publish_playback_buffer_health(
+    let ready = status == PlaybackBufferStatusKind::Ready;
+    let outcome = publish_playback_buffer_health(
         swarm,
         topic,
-        targets,
         session_id,
         local_peer_id,
         status,
         buffered_until_ms,
-    )
+        false,
+    );
+    // One delayed retry, coalesced with any newer progress. A failed retry
+    // must not start an endless publish loop in an empty room.
+    if ready && !matches!(outcome, Ok(RoomPublishOutcome::Published)) {
+        playback_health.retry_ready();
+    }
+    outcome.map(|_| ())
 }
 
 fn publish_playback_buffer_health(
     swarm: &mut Network,
     topic: &gossipsub::IdentTopic,
-    targets: &PublishTargets<'_>,
     session_id: &str,
     local_peer_id: PeerId,
     status: PlaybackBufferStatusKind,
     buffered_until_ms: Option<u64>,
-) -> Result<()> {
-    publish_room_wire(
+    request_refresh: bool,
+) -> Result<RoomPublishOutcome> {
+    publish_room_wire_with_outcome(
         swarm,
         topic,
-        targets,
         &WireMessage::PlaybackBufferHealth {
             session_id: session_id.to_string(),
             peer_id: local_peer_id.to_string(),
             status,
             buffered_until_ms,
+            sequence: NONCE_SEQ.fetch_add(1, Ordering::Relaxed) + 1,
+            request_refresh,
             nonce: new_nonce(local_peer_id),
         },
     )
@@ -8239,6 +8279,8 @@ async fn apply_remote_playback_state(
 async fn send_playback_view(ui: &mpsc::Sender<UiEvent>, state: &PlaybackState) {
     let now = current_timestamp_micros();
     let playback = state.track.as_ref().map(|track| PlaybackView {
+        session_id: state.session_id.clone(),
+        track_id: track.track_id.clone(),
         title: track.title.clone(),
         playing: playback_should_be_audible(state, now),
         position_ms: playback_position_ms(state, now),
@@ -11119,7 +11161,11 @@ mod tests {
 
         let mut idle = playback;
         idle.track = None;
-        assert!(should_sync_player_to_playback_state(&buffer, &idle));
+        assert!(!should_sync_player_to_playback_state(&buffer, &idle));
+        assert!(should_sync_player_to_playback_state(
+            &BufferCoordinator::new(),
+            &idle
+        ));
     }
 
     #[test]
@@ -11419,6 +11465,8 @@ mod tests {
                 &WireMessage::PlaybackBufferHealth {
                     session_id: "session".to_string(),
                     peer_id: source.to_string(),
+                    sequence: 1,
+                    request_refresh: true,
                     status: PlaybackBufferStatusKind::Ready,
                     buffered_until_ms: Some(12_000),
                     nonce: 1,
@@ -11546,6 +11594,8 @@ mod tests {
                 &WireMessage::PlaybackBufferHealth {
                     session_id: "session".to_string(),
                     peer_id: other.to_string(),
+                    sequence: 1,
+                    request_refresh: true,
                     status: PlaybackBufferStatusKind::Ready,
                     buffered_until_ms: Some(12_000),
                     nonce: 1,
