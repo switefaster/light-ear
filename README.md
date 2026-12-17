@@ -1,14 +1,22 @@
-# light-ear
+<h1 align="center">
+  <img src="desktop/public/light-ear.png" alt="" width="128" height="128"><br>
+  light-ear
+</h1>
 
-`light-ear` is a Rust/libp2p peer-to-peer chat and shared listening app. Peers can chat, co-manage a music queue, and keep playback state roughly synchronized through the Tauri desktop shell.
+<p align="center">
+  <a href="https://github.com/switefaster/light-ear/actions/workflows/build.yml"><img src="https://github.com/switefaster/light-ear/actions/workflows/build.yml/badge.svg?branch=main" alt="Build status on main"></a>
+  <a href="https://github.com/switefaster/light-ear/releases/latest"><img src="https://img.shields.io/github/v/release/switefaster/light-ear" alt="Latest release"></a>
+</p>
+
+`light-ear` (𦕤, by Yaossg) is a Rust/libp2p peer-to-peer chat and shared listening app. Peers can chat, co-manage a music queue, and keep playback state roughly synchronized through the Tauri desktop shell.
 
 ## Run
 
 The primary client is the Tauri desktop app. Install frontend dependencies and build the web assets from the repository root:
 
 ```powershell
-npm.cmd install
-npm.cmd run build
+npm install
+npm run build
 ```
 
 Run the desktop app in development with the Tauri CLI:
@@ -162,4 +170,4 @@ Use `docs/test-report-audit.md` to see how the real-world test report maps to cu
 
 ## Credits
 
-The light-ear app icon was created by ChatGPT.
+The light-ear app icon was created by ChatGPT. The update functions is powered by DHW AppStream.
