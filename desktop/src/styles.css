@@ -730,6 +730,34 @@ h2 {
   min-width: 0;
 }
 
+.player-title {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.track-source {
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  color: var(--green-dark);
+  background: transparent;
+}
+
+.track-source:is(:hover, :focus-visible):not(:disabled) {
+  background: rgba(47, 159, 120, 0.13);
+}
+
+.track-source:disabled {
+  color: #999;
+  opacity: 1;
+}
+
 .player-track h2 {
   overflow: hidden;
   font-size: 19px;

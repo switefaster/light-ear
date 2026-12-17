@@ -118,10 +118,26 @@ pub struct VoteProposal {
     pub created_at_micros: i64,
 }
 
+/// Derive a public page from a shared identity. Never open a peer's media URL,
+/// referrer, or a path from a local import.
+pub fn track_source_url(track_id: &str) -> Option<String> {
+    if let Some(id) = crate::netease::song_id_from_track_id(track_id) {
+        return Some(format!("{}/song?id={id}", crate::netease::ORIGIN));
+    }
+    if !crate::buffered_audio::valid_bilibili_id(track_id) {
+        return None;
+    }
+    let mut fields = track_id.split(':').skip(1);
+    let bvid = fields.next()?;
+    let part = fields.next()?.parse::<u64>().ok()?;
+    Some(format!("https://www.bilibili.com/video/{bvid}/?p={part}"))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlaybackView {
     pub session_id: String,
     pub track_id: String,
+    pub source_url: Option<String>,
     pub title: String,
     pub playing: bool,
     pub position_ms: u64,
@@ -173,6 +189,7 @@ pub struct PlaybackBufferView {
     pub operation_id: String,
     pub session_id: String,
     pub track_id: String,
+    pub source_url: Option<String>,
     pub kind: PlaybackBufferOperationKind,
     pub local_status: PlaybackBufferStatusKind,
     pub ready: usize,
@@ -747,6 +764,34 @@ mod tests {
             position_ms: 0,
             anchor_time_micros: 1_700_000_000_000_000,
             rate: 1.0,
+        }
+    }
+
+    #[test]
+    fn track_source_url_preserves_parts_and_only_opens_public_pages() {
+        assert_eq!(
+            track_source_url("bilibili:BV196Ex61ES1:12:123").as_deref(),
+            Some("https://www.bilibili.com/video/BV196Ex61ES1/?p=12")
+        );
+        assert_eq!(
+            track_source_url("bilibili:BV196Ex61ES1:1:456").as_deref(),
+            Some("https://www.bilibili.com/video/BV196Ex61ES1/?p=1")
+        );
+        assert_eq!(
+            track_source_url("netease:420664").as_deref(),
+            Some("https://music.163.com/song?id=420664")
+        );
+        for id in [
+            "local-1234567890",
+            "file:///song.mp3",
+            "https://example.org/",
+            "netease:0",
+            "netease:420664&redirect=example.org",
+            "bilibili:BV196Ex61ES1:0:456",
+            "bilibili:BV196Ex61ES1:2:456:extra",
+            "bilibili:BV196Ex61ES/:2:456",
+        ] {
+            assert_eq!(track_source_url(id), None, "{id}");
         }
     }
 

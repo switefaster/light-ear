@@ -7,6 +7,7 @@ import {
   CircleAlert,
   ChevronDown,
   Check,
+  ExternalLink,
   GripVertical,
   FileAudio,
   Hash,
@@ -862,6 +863,29 @@ function RollingTitle({ as: Tag, children }) {
   return <Tag ref={viewport} className="rolling-title" title={children}><span>{children}</span></Tag>;
 }
 
+function TrackSourceLink({ track, onCommand }) {
+  if (!track) return null;
+  const icon = <ExternalLink size={16} strokeWidth={2} aria-hidden="true" />;
+  if (!track.source_url) {
+    const label = track.track_id?.startsWith("local-") ? "Local audio has no online source" : "Source unavailable";
+    return <button className="track-source" type="button" disabled title={label} aria-label={label}>{icon}</button>;
+  }
+
+  const label = track.track_id.startsWith("netease:") ? "Open song on NetEase Music" : "Open video on Bilibili";
+  function openSource(event) {
+    if (isPreview) return;
+    event.preventDefault();
+    onCommand("open_track_source", { trackId: track.track_id });
+  }
+  return (
+    <a className="track-source" href={track.source_url} target="_blank" rel="noopener noreferrer"
+      title={label} aria-label={label} onClick={openSource}
+      onAuxClick={(event) => { if (event.button === 1) openSource(event); }}>
+      {icon}
+    </a>
+  );
+}
+
 function PlayerDock({
   media,
   playback,
@@ -879,7 +903,7 @@ function PlayerDock({
   const playPauseCommand = playback?.playing ? "pause" : "resume";
   const playPauseLabel = playback ? (playback.playing ? "Pause" : "Resume") : "Play/Pause";
   const preparing = buffer?.kind === "start";
-  const title = preparing ? buffer.title : playback?.title;
+  const track = preparing ? buffer : playback;
   const bufferLabel = buffer
     ? `${formatBufferKind(buffer.kind)} ${buffer.ready}/${buffer.eligible_peers} ready (${buffer.threshold} needed)`
     : null;
@@ -891,7 +915,10 @@ function PlayerDock({
     <section className="player-dock" aria-label="Playback controls">
       <div className="player-track">
         <p className="overline">{preparing ? "Preparing" : "Now Playing"}</p>
-        <RollingTitle as="h2">{title || "Idle"}</RollingTitle>
+        <div className="player-title">
+          <RollingTitle as="h2">{track?.title || "Idle"}</RollingTitle>
+          <TrackSourceLink track={track} onCommand={onCommand} />
+        </div>
         <div className="playback-details">
           <span className={`pill ${playback?.playing ? "playing" : playback ? "paused" : "neutral"}`}>
             {preparing ? "buffering" : playback ? (playback.playing ? "playing" : "paused") : "standing by"}
@@ -2005,7 +2032,8 @@ function previewPeerNames() {
 function previewPlayback() {
   return {
     session_id: "preview",
-    track_id: "preview-track",
+    track_id: "bilibili:BV196Ex61ES1:1:123",
+    source_url: "https://www.bilibili.com/video/BV196Ex61ES1/?p=1",
     title: "Bilibili session warmup",
     playing: true,
     position_ms: 83_000,

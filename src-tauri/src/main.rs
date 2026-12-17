@@ -499,24 +499,38 @@ async fn launch_logs(app: AppHandle) -> Result<Vec<Record>, String> {
     .await
     .map_err(|e| e.to_string())?
 }
+
+fn open_in_default_app(target: impl AsRef<std::ffi::OsStr>) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    let opener = "explorer.exe";
+    #[cfg(target_os = "macos")]
+    let opener = "open";
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let opener = "xdg-open";
+    std::process::Command::new(opener)
+        .arg(target)
+        .spawn()
+        .map(|mut child| {
+            thread::spawn(move || child.wait());
+        })
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn open_track_source(track_id: String) -> Result<(), String> {
+    let url = light_ear::core::track_source_url(&track_id)
+        .ok_or("This track has no public source page.")?;
+    tauri::async_runtime::spawn_blocking(move || open_in_default_app(url))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 async fn open_log_folder(app: AppHandle) -> Result<(), String> {
     let dir = app.state::<DesktopLog>().directory.clone();
     tauri::async_runtime::spawn_blocking(move || {
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        #[cfg(target_os = "windows")]
-        let opener = "explorer.exe";
-        #[cfg(target_os = "macos")]
-        let opener = "open";
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        let opener = "xdg-open";
-        std::process::Command::new(opener)
-            .arg(&dir)
-            .spawn()
-            .map(|mut child| {
-                thread::spawn(move || child.wait());
-            })
-            .map_err(|e| e.to_string())
+        open_in_default_app(dir)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -931,6 +945,7 @@ fn main() {
             export_status_logs,
             launch_logs,
             open_log_folder,
+            open_track_source,
             report_interface_issue,
             check_for_update,
             install_update,

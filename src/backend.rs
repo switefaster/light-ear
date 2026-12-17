@@ -8281,6 +8281,7 @@ async fn send_playback_view(ui: &mpsc::Sender<UiEvent>, state: &PlaybackState) {
     let playback = state.track.as_ref().map(|track| PlaybackView {
         session_id: state.session_id.clone(),
         track_id: track.track_id.clone(),
+        source_url: crate::core::track_source_url(&track.track_id),
         title: track.title.clone(),
         playing: playback_should_be_audible(state, now),
         position_ms: playback_position_ms(state, now),

@@ -376,6 +376,11 @@ impl BufferOperation {
         };
 
         PlaybackBufferView {
+            source_url: self
+                .state
+                .track
+                .as_ref()
+                .and_then(|track| crate::core::track_source_url(&track.track_id)),
             queue_item_id: self.queue_item_id.clone(),
             title: self
                 .state

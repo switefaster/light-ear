@@ -456,6 +456,7 @@ The desktop UI should keep these behaviours:
 - chat history remains scrollable and only auto-follows when already near the latest message;
 - peer display names are aliases, not identities;
 - `desktop/src/playback.js` matches the local decoded range to the preparing or playing session and track. It retains that range across idle ticks during preparation and across the separate preparation and commit events.
+- The preparation and playback views derive a public source link from the canonical track ID. The desktop command `open_track_source` accepts only the ID and reconstructs the Bilibili part or NetEase song page before launching the default browser. Local imports have no link.
 - volume is local-only.
 
 ## Relay/Rendezvous Server

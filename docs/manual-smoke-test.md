@@ -178,6 +178,10 @@ Capture on failure:
    the end of a fully buffered song and verify playback continues. Then starve
    enough listeners to lose quorum and confirm a genuine shortage still pauses
    the room after three seconds. Inspect the report counts in the pause log.
+10. Open the link beside a long Bilibili title during preparation and check
+    that the default browser shows the selected part. Repeat with a paused
+    NetEase song using the keyboard. Confirm the icon is grey and disabled
+    for local files and disappears when the player is idle.
 
 Pass signals:
 

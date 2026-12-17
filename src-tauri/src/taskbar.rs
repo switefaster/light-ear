@@ -145,6 +145,7 @@ mod tests {
         let mut view = PlaybackView {
             session_id: "session".into(),
             track_id: "track".into(),
+            source_url: None,
             title: "song".into(),
             leader_peer_id: "peer".into(),
             position_ms: 45_000,

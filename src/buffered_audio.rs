@@ -164,7 +164,7 @@ pub(crate) fn decode_opus(bytes: &[u8], ms: u64) -> Option<Vec<f32>> {
     Some(out.get(first..first + ms as usize * 96)?.to_vec())
 }
 
-fn valid_bilibili_id(id: &str) -> bool {
+pub(crate) fn valid_bilibili_id(id: &str) -> bool {
     let mut parts = id.split(':');
     parts.next() == Some("bilibili")
         && parts.next().is_some_and(|s| {

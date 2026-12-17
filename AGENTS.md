@@ -125,6 +125,10 @@ Keep their real libp2p transports and run the full suite with both decoder confi
   before creating a vote.
 - The desktop transport exposes play/pause as a single state-driven control.
   It should still map to the existing `pause` and `resume` backend commands.
+- The source link follows the displayed track during preparation and playback.
+  Keep `open_track_source` restricted to canonical IDs. Use `core::track_source_url`
+  for the public Bilibili part or NetEase song page and disable the link for
+  local audio. Never launch a peer-supplied URL or path.
 - Volume is a local playback setting. It should not enter room votes or shared
   playback wire state, and changing it should not rebuild the audio sink.
 - Bilibili/audio streaming prepare runs off the main swarm event loop. Range
