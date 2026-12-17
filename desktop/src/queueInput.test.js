@@ -1,6 +1,35 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { clipboardSong, filterParts, partInput } from "./queueInput.js";
+import { clipboardSong, filterParts, partInput, readQueueClipboard } from "./queueInput.js";
+
+test("macOS queue autofill never requests WebKit's Paste menu", async () => {
+  let webReads = 0;
+  const clipboard = { readText: async () => { webReads++; return "unexpected"; } };
+  const mac = { platform: "MacIntel", clipboard };
+  const link = "https://www.bilibili.com/video/BV196Ex61ES1?p=2";
+  let command;
+  const text = await readQueueClipboard(async name => { command = name; return link; }, mac);
+  assert.equal(command, "read_clipboard_text");
+  assert.equal(clipboardSong(text), "BV196Ex61ES1?p=2");
+  assert.equal(await readQueueClipboard(async () => "", mac), "");
+  const noText = async () => { throw new Error("no text on clipboard"); };
+  assert.equal(await readQueueClipboard(noText, mac), "");
+  assert.equal(await readQueueClipboard(noText, { userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X)", clipboard }), "");
+  assert.equal(webReads, 0);
+});
+
+test("other desktops only fall back to the WebView when native text is unavailable", async () => {
+  let webReads = 0;
+  const browser = { platform: "Linux x86_64", clipboard: {
+    readText: async () => { webReads++; return "BV196Ex61ES1"; },
+  } };
+  assert.equal(await readQueueClipboard(async () => "", browser), "");
+  assert.equal(webReads, 0);
+  const failed = async () => { throw new Error("native read failed"); };
+  assert.equal(await readQueueClipboard(failed, browser), "BV196Ex61ES1");
+  assert.equal(webReads, 1);
+  assert.equal(await readQueueClipboard(failed, { platform: "Win32", clipboard: { readText: failed } }), "");
+});
 
 test("clipboard suggestions keep only the video identity and explicit part", () => {
   const video = "https://www.bilibili.com/video/BV196Ex61ES1/?share_source=copy_link&p=12&t=30";

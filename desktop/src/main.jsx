@@ -35,7 +35,7 @@ import "./styles.css";
 import { roomActivity, showFeedback, updateMembership, updateNames, updateQueue } from "./activity.js";
 import { deliveryLabel } from "./topology.js";
 import { updatePlayback, visibleCache, cacheRangeForPlayback } from "./playback.js";
-import { clipboardSong, filterParts, partInput } from "./queueInput.js";
+import { clipboardSong, filterParts, partInput, readQueueClipboard } from "./queueInput.js";
 import TopologyDialog from "./TopologyDialog.jsx";
 import StatusLog from "./StatusLog.jsx";
 import SettingsDialog from "./SettingsDialog.jsx";
@@ -829,7 +829,7 @@ function RoomNavBar({
             if (event.button === 2 || event.ctrlKey) event.preventDefault();
           }}
           onClick={(event) => {
-            if (!event.ctrlKey || event.detail === 0) onQueue();
+            if (event.button === 0 && !event.ctrlKey) onQueue();
           }}
         >
           <ListMusic size={17} aria-hidden="true" />
@@ -1081,7 +1081,7 @@ function QueueDrawer({ open, room, items, localPeerId, callCommand, onClose, onR
     drawerRef.current.querySelector(".drawer-head button")?.focus();
     let cancelled = false;
     if (!edited.current && !pending.current) {
-      readClipboardText().then(text => {
+      readQueueClipboard(invoke).then(text => {
         if (cancelled || edited.current || pending.current) return;
         const song = clipboardSong(text);
         if (song) setInput(song);
@@ -1740,23 +1740,6 @@ function appendStatus(room, status) {
 
 function setConfigValue(setConfig, key, value) {
   setConfig((current) => ({ ...current, [key]: value }));
-}
-
-async function readClipboardText() {
-  try {
-    const text = await invoke("read_clipboard_text");
-    if (typeof text === "string" && text) return text;
-  } catch {
-    // Fall back to the WebView clipboard API below.
-  }
-
-  if (!navigator.clipboard?.readText) return "";
-
-  try {
-    return await navigator.clipboard.readText();
-  } catch {
-    return "";
-  }
 }
 
 function lines(value) {

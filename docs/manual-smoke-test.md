@@ -291,8 +291,11 @@ Run `cargo test --lib --locked three_relays_move_verified_pieces_off_a_congested
 - Linux WebKit/iBus/fcitx input can enter Chinese text in the composer.
 - Queue drawer has no insert-position field.
 - On macOS, right-click and Control-click the **Queue** label, icon and count.
-  Each should leave the drawer closed with no context menu. Verify a normal
-  click and keyboard activation still open it.
+  Each should leave the drawer closed with no context menu. With an empty
+  clipboard or a copied image, open **Queue** by click, Enter and Space.
+  Check that no Paste menu appears. Copy a supported link and use Command-V
+  in the field. Reopen the drawer in a fresh room with a copied link and
+  check that native autofill also works.
 - Pointer drag or keyboard move controls open a move vote.
 - The combined play/pause button maps to pause while playing and resume while
   paused; it is disabled while idle.

@@ -481,10 +481,13 @@ or uses signed room audio. Limit helpers to two concurrent jobs and eight
 requests per sender, 24 total, per 30 seconds. Switching rooms drops both
 pending requests and helper jobs.
 
-Clipboard-based queue auto-fill uses a Rust-side Tauri clipboard-manager command
-first, with WebView `navigator.clipboard` only as a fallback. The Rust command
-runs clipboard reads off the main thread so Linux clipboard providers cannot
-freeze the app while serving data. Autofill and explicit paste shorten recognized
+Queue autofill uses the Tauri clipboard-manager command off the main thread
+so Linux clipboard providers cannot freeze the app while serving data.
+A successful empty read leaves the field empty. On macOS a failed read
+also leaves the field empty because WebKit's `navigator.clipboard.readText()`
+can trigger a native Paste menu independently of the DOM context menu.
+Other platforms retain the WebView fallback on native failure.
+Autofill and explicit paste shorten recognized
 video links to the BV ID with any explicit part parameters, and NetEase song
 links to the decimal ID. Short links keep the path and query until resolution.
 Bare numbers are accepted on manual entry only.

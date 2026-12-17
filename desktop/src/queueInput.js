@@ -18,6 +18,24 @@ function compactSong(url) {
   return /^\d+$/.test(id) ? id : "";
 }
 
+export async function readQueueClipboard(invoke, browser = navigator) {
+  try {
+    const text = await invoke("read_clipboard_text");
+    if (typeof text === "string") return text;
+  } catch {
+    // Native reads can fail when the clipboard contains only an image or files.
+  }
+
+  // On macOS, WebKit can show a native Paste menu for readText() even if
+  // contextmenu is canceled. Leave explicit paste to the input's paste event.
+  if (browser.platform?.startsWith("Mac") || browser.userAgent?.includes("Macintosh")) return "";
+  try {
+    return (await browser.clipboard?.readText?.()) ?? "";
+  } catch {
+    return "";
+  }
+}
+
 // Autofill is local. Never follow a clipboard URL until Add is pressed.
 export function clipboardSong(text) {
   if (!text || text.length > 8192) return "";

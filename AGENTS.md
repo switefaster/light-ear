@@ -342,9 +342,11 @@ Keep their real libp2p transports and run the full suite with both decoder confi
   messages. Match the signed author, pending nonce, provider, ID and explicit
   part. Keep the helper work bounded, prevent recursive requests and drop all
   outstanding lookups and helper work on a room change.
-- Clipboard-based queue auto-fill should use the Tauri clipboard-manager
-  command first and fall back to the WebView `navigator.clipboard` API only if
-  the command fails. On Linux, clipboard reads must not run on the main thread.
+- Queue autofill uses the Tauri clipboard-manager command. An empty string
+  is a successful read. On macOS, never call WebKit's `readText()` for
+  autofill, since it can display a native Paste menu. Keep manual paste
+  available. Other platforms can fall back to the WebView on native failure.
+  On Linux, clipboard reads must stay off the main thread.
 - Peer display names are UI aliases learned from name claims and chat/history
   records. Queue requester and playback leader labels should use those aliases
   when available, but peer id remains the unique identity.
