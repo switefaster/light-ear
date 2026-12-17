@@ -727,8 +727,8 @@ function RequiredUpdate({ update, onInstall, onRetryCheck }) {
   const installing = status === "installing";
   const restarting = status === "restarting";
   const busy = checking || installing || restarting;
-  const percent = progress?.contentLength > 0
-    ? Math.min(100, Math.floor(100 * progress.downloaded / progress.contentLength))
+  const percent = installing && progress?.contentLength > 0
+    ? Math.min(100, Math.max(0, 100 * progress.downloaded / progress.contentLength))
     : undefined;
   let heading = info ? "Update required" : "Update check failed";
   if (checking) heading = "Checking for updates";
@@ -736,18 +736,27 @@ function RequiredUpdate({ update, onInstall, onRetryCheck }) {
   if (restarting) heading = "Restarting light-ear";
 
   return (
-    <main className="setup-page">
+    <main className="setup-page update-page">
       <section className="setup-card required-update" aria-labelledby="update-heading">
         <div aria-live="polite">
           <h1 id="update-heading">{heading}</h1>
           {info && <p>Install light-ear {info.version} to connect.</p>}
           {status === "failed" && <p role="alert">{message}</p>}
         </div>
-        {busy ? <progress aria-label={heading} max={100} value={installing ? percent : undefined} /> :
+        {busy ? (
+          <div className="update-progress" role="progressbar" aria-labelledby="update-heading"
+            aria-valuenow={percent === undefined ? undefined : Math.floor(percent)}>
+            {percent === undefined
+              ? <span key="sweep" className="update-sweep" />
+              : <span key="fill" className="update-fill" style={{ transform: `translateX(${percent - 100}%)` }} />}
+          </div>
+        ) : (
           <button type="button" className="btn primary" onClick={info ? onInstall : onRetryCheck}>
             {info ? (status === "failed" ? "Retry installation" : "Install and restart") : "Retry update check"}
-          </button>}
+          </button>
+        )}
       </section>
+      <small className="update-credit">Gloriously Powered by <strong>DHW AppStream</strong></small>
     </main>
   );
 }

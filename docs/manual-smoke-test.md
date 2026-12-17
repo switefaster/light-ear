@@ -287,6 +287,11 @@ Run `cargo test --lib --locked three_relays_move_verified_pieces_off_a_congested
 
 ## UI Regression Checks
 
+- In a packaged build with an update available, check that the green bar
+  sweeps smoothly while checking and follows download progress once the
+  total size is known. Verify **Gloriously Powered by DHW AppStream** stays
+  in the bottom-right corner throughout. With reduced motion enabled, the
+  sweep should stay still and download progress should update immediately.
 - Chinese IME composition does not submit partial text when pressing Enter.
 - Linux WebKit/iBus/fcitx input can enter Chinese text in the composer.
 - Queue drawer has no insert-position field.

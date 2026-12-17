@@ -324,10 +324,39 @@ h2 {
   justify-content: end;
 }
 
-.required-update { max-width: 460px; }
+.update-page { grid-template-rows: minmax(32px, 1fr) auto minmax(32px, 1fr); }
+.required-update { grid-row: 2; max-width: 460px; }
 .required-update p { margin: 8px 0 0; color: var(--muted); overflow-wrap: anywhere; }
-.required-update progress { width: 100%; accent-color: var(--green-dark); }
 .required-update button { justify-self: start; padding-inline: 16px; }
+.update-progress {
+  height: 8px;
+  overflow: hidden;
+  border-radius: 4px;
+  background: #e1e6dc;
+}
+.update-progress span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--green-dark), var(--green));
+}
+.update-sweep { width: 40%; transform: translateX(75%); }
+@media (prefers-reduced-motion: no-preference) {
+  .update-sweep { animation: update-sweep 1.35s ease-in-out infinite alternate; }
+  .update-fill { transition: transform 180ms linear; }
+}
+@keyframes update-sweep {
+  from { transform: translateX(0); }
+  to { transform: translateX(150%); }
+}
+.update-credit {
+  grid-row: 3;
+  place-self: end;
+  color: #c9c5b8;
+  font-size: 13px;
+  text-align: right;
+}
+.update-credit strong { color: var(--paper); }
 
 .queue-nav-button {
   min-width: 0;
