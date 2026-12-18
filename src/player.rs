@@ -195,17 +195,20 @@ struct Catchup {
     deadline: Option<Instant>,
 }
 impl Catchup {
-    fn stranded(&mut self, target: u64, end: u64, now: Instant) -> bool {
+    fn stranded(&mut self, target: u64, end: u64, now: Instant, window: Option<[u64; 2]>) -> bool {
         if self.last.is_none_or(|(prev, _)| prev != end) {
             self.last = Some((end, now));
         }
         let deadline = *self.deadline.get_or_insert(now + Duration::from_secs(90));
+        let expired =
+            window.is_some_and(|[start, until]| end < start && start <= target && target < until);
+        let grace = if expired { 2 } else { 5 };
         if self.rebases < 2
             && now < deadline
-            && target > end + 5000
+            && (expired || target > end.saturating_add(5000))
             && self
                 .last
-                .is_some_and(|(_, at)| now.duration_since(at) >= Duration::from_secs(5))
+                .is_some_and(|(_, at)| now.duration_since(at) >= Duration::from_secs(grace))
         {
             self.last = None;
             self.rebases += 1;
@@ -876,6 +879,7 @@ impl AudioPlayer {
                     position_ms,
                     streaming.pcm.buffered_until_ms(),
                     Instant::now(),
+                    streaming.bytes.peer_window(),
                 );
             if !ready
                 && !self.playing
@@ -3387,7 +3391,14 @@ fn throttle_streaming_decode(
         }
 
         let current_position_ms = playback_position.load(Ordering::Relaxed).min(duration_ms);
-        pcm.trim_before(current_position_ms, STREAM_PCM_RETAIN_BEHIND_MS);
+        // Keep a bounded history for delayed listeners, including the time
+        // spent on provider resolution before falling back to the room.
+        let history_ms = if progress.track.local_audio.is_none() {
+            20_000
+        } else {
+            STREAM_PCM_RETAIN_BEHIND_MS
+        };
+        pcm.trim_before(current_position_ms, history_ms);
         let buffered_until_ms = pcm.buffered_until_ms().min(duration_ms);
         let extra = pcm.inner.0.lock().unwrap().extra_ms;
         let should_wait = decode_window_full(

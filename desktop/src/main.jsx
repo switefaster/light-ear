@@ -85,6 +85,7 @@ const initialRoom = {
   toasts: [],
   statuses: [],
   playback: null,
+  unavailablePlayback: null,
   playbackCache: null,
   playbackBuffer: null,
   peerCount: 0,
@@ -670,6 +671,7 @@ function RoomConsole({ room, setRoom, callCommand, onOpenSettings, onOpenPeers, 
 
       <PlayerDock
         playback={playback}
+        unavailable={room.unavailablePlayback}
         media={room.mediaMetrics}
         cache={cache}
         buffer={room.playbackBuffer}
@@ -898,6 +900,7 @@ function TrackSourceLink({ track, onCommand }) {
 function PlayerDock({
   media,
   playback,
+  unavailable,
   cache,
   buffer,
   progress,
@@ -912,7 +915,7 @@ function PlayerDock({
   const playPauseCommand = playback?.playing ? "pause" : "resume";
   const playPauseLabel = playback ? (playback.playing ? "Pause" : "Resume") : "Play/Pause";
   const preparing = buffer?.kind === "start";
-  const track = preparing ? buffer : playback;
+  const track = preparing ? buffer : playback ?? unavailable;
   const bufferLabel = buffer
     ? `${formatBufferKind(buffer.kind)} ${buffer.ready}/${buffer.eligible_peers} ready (${buffer.threshold} needed)`
     : null;
@@ -923,21 +926,21 @@ function PlayerDock({
   return (
     <section className="player-dock" aria-label="Playback controls">
       <div className="player-track">
-        <p className="overline">{preparing ? "Preparing" : "Now Playing"}</p>
+        <p className="overline">{preparing ? "Preparing" : unavailable ? "Room track" : "Now Playing"}</p>
         <div className="player-title">
           <RollingTitle as="h2">{track?.title || "Idle"}</RollingTitle>
           <TrackSourceLink track={track} onCommand={onCommand} />
         </div>
         <div className="playback-details">
           <span className={`pill ${playback?.playing ? "playing" : playback ? "paused" : "neutral"}`}>
-            {preparing ? "buffering" : playback ? (playback.playing ? "playing" : "paused") : "standing by"}
+            {preparing ? "buffering" : unavailable ? "audio unavailable here" : playback ? (playback.playing ? "playing" : "paused") : "standing by"}
           </span>
           {media?.representation?.includes("-opus-") && <span className="pill" title="Lower bitrate for this listener only">Opus · 128 kbps</span>}
           {media?.waiting && <span role="status" className="pill buffering">Waiting for an audio source</span>}
           {media?.shortfall_kib_s > 0 && <span className="pill buffering">{deliveryLabel(media)}</span>}
           {bufferLabel && <span className="pill buffering">{bufferLabel}</span>}
           {!bufferLabel && cacheLabel && <span className="pill buffering">{cacheLabel}</span>}
-          {!preparing && <span>{playback ? `leader ${leaderName}` : "no track selected"}</span>}
+          {!preparing && !unavailable && <span>{playback ? `leader ${leaderName}` : "no track selected"}</span>}
         </div>
       </div>
 
@@ -1700,7 +1703,7 @@ function applyBackendEvent(current, event) {
     case "room_directory": {
       const {active, rooms} = event.payload;
       if (active === current.active) return {...current, rooms};
-      return {...current, active, rooms, networkMetrics: null, audioImports:{}, mediaMetrics:null, messages: [], ...roomActivity(event.at), toasts: [], peerNames: [], playback: null, playbackCache: null, playbackBuffer: null, queue: null, queueLookupAssistance: false, vote: null, peerCount: 0, hadPeers: false, peerDropAlert: false};
+      return {...current, active, rooms, networkMetrics: null, audioImports:{}, mediaMetrics:null, messages: [], ...roomActivity(event.at), toasts: [], peerNames: [], playback: null, unavailablePlayback: null, playbackCache: null, playbackBuffer: null, queue: null, queueLookupAssistance: false, vote: null, peerCount: 0, hadPeers: false, peerDropAlert: false};
     }
     case "peer_count": {
       const peerCount = Math.max(0, Number(event.payload) || 0);
@@ -1725,6 +1728,7 @@ function applyBackendEvent(current, event) {
     case "history":
       return { ...current, messages: event.payload };
     case "playback":
+    case "playback_unavailable":
     case "playback_cache":
     case "playback_buffer":
       return updatePlayback(current, event);

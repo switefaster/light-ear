@@ -77,6 +77,9 @@ pub struct QueueState {
     pub updated_at_micros: i64,
     pub updated_by: String,
     pub items: Vec<QueueItem>,
+    /// Highest ordered append seen from each requester, including consumed items.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_adds: Option<BTreeMap<String, i64>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -341,6 +344,13 @@ pub enum FrontendEvent {
     /// A newly accepted live chat from another peer in the joined room.
     IncomingChat,
     Playback(Option<PlaybackView>),
+    /// Room metadata only. This device has no playable stream for the session.
+    PlaybackUnavailable {
+        session_id: String,
+        track_id: String,
+        title: String,
+        source_url: Option<String>,
+    },
     PlaybackCache(Option<PlaybackCacheView>),
     PlaybackBuffer(Option<PlaybackBufferView>),
     Queue(QueueState),
@@ -411,6 +421,9 @@ pub enum WireMessage {
     },
     PlaybackState {
         state: PlaybackState,
+        /// The sender carries the observed revision across room leadership changes.
+        #[serde(default)]
+        ordered: bool,
         #[serde(default)]
         nonce: u64,
     },
@@ -439,6 +452,8 @@ pub enum WireMessage {
         /// Version the leader expects to publish when this preparation commits.
         #[serde(default)]
         commit_version: Option<u64>,
+        #[serde(default)]
+        ordered: bool,
         operation_id: String,
         session_id: String,
         track_id: String,
@@ -490,6 +505,8 @@ pub enum WireMessage {
         updated_at_micros: i64,
         item_count: usize,
         #[serde(default)]
+        digest: Option<u64>,
+        #[serde(default)]
         nonce: u64,
     },
     QueueRequest {
@@ -497,6 +514,8 @@ pub enum WireMessage {
         target: String,
         known_version: u64,
         known_updated_at_micros: i64,
+        #[serde(default)]
+        known_digest: Option<u64>,
         #[serde(default)]
         nonce: u64,
     },

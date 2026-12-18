@@ -206,9 +206,12 @@ Current rules:
 - Move always requires a vote.
 - Remove is direct only for the peer that requested the queue item. Other peers must vote.
 - Remove/move execution is based on `item_id`, not display index.
-- Queue snapshots are ordered by updated timestamp first, then version tie-break.
+- Queue snapshots carry a bounded map of the most recent append seen from each requester. The original requester serializes adds and allocates increasing timestamps even when a helper resolves the metadata. A replica can omit an item as a removal or consumption only after observing its append. Keep unseen concurrent adds. Resolve order by queue version, then update time, then item IDs. Announce a merged snapshot when neither input describes the result.
+- Queue summaries and requests include a digest of the ordered item IDs. A mismatch triggers synchronization even at equal revision or when a peer with a lower revision has an unseen add. Older snapshots without append history still use whole-queue replacement. A start that overtakes its queue update requests the coordinator's queue through the existing rate-limited gossip path.
 
 ### Playback Rules
+
+- Coordinators inherit the highest observed playback revision. The `ordered` flag distinguishes these commits from earlier clients that could reset their counter during handoff. Compare the revision before comparing leader issue times. Within a revision, accept only newer samples from the same timeline. Retain the previous local anchor if variable delivery delay would rewind the running clock. A seek or pause establishes a new revision.
 
 - The queue head’s requester leads its start while present. Otherwise the first available member in peer-ID order takes over. For all sources a replacement coordinator continues active playback at the current position, or reissues a pending preparation with the same session, reserved item and remaining deadline.
 - Preparation, coordinator election and playback health exclude signed departures immediately and discount unreachable members after five seconds of route repair. Members reached through bridges remain eligible. Signed directory membership and vote thresholds are unchanged. A two-listener room requires both listeners.
@@ -268,6 +271,8 @@ Current rules:
 - Follower-side local media failure stops local audio and clears the local
   playback view, but it keeps the room playback state in `MusicState` so queue
   sync or peer churn cannot accidentally trigger the next queued item.
+  The desktop displays the room title separately with an unavailable indicator
+  until another session or an idle commit arrives. There is no local progress.
 - Output-open failures include the cpal host, default-device description, and
   stable device id when available. This is especially useful for Linux/Wayland
   reports where PipeWire/ALSA default device configuration may be missing even
@@ -283,7 +288,7 @@ Current rules:
 - Duplicate or unknown ready messages do not change ready count.
 - Peer disconnect removes that peer from pending expected/ready sets; if all remaining expected peers are ready, playback may start.
 - Idle playback state does not block starting the next queued item.
-- Track finish is normalized to idle, then the leader tries to start the next queued item.
+- Only the coordinator ends a track. A follower reaching EOF keeps the room session and awaits the next transition or coordinator takeover. The coordinator repeats its original idle commit at summary time to recover a missed stop without making that commit newer.
 
 ### Vote Rules
 
@@ -311,6 +316,8 @@ The listener signs a request binding the room, provider, canonical track ID and 
 The binary `/light-ear/media/2` protocol adds inventory probes and temporary assistance. A probe response uses a small proof-free JSON inventory correlated to the exact connection and outbound request. It reports a contiguous cached range near the requested index, the decoded window, Opus capability and overload. It never counts as verified delivery. `src/media_assist.rs` renews ten-second grants only for current signed members of the same room and locally referenced tracks. Recheck identity, authorization, grant and root before uploading. Off-tree misses cannot trigger forwarding. Temporary peer links stay out of locally advertised forwarding edges and are released on expiry, inactivity or room changes.
 
 `src/delivery.rs` monitors contiguous coverage, its slope, verified bytes, request completion p95, RTT and outstanding bytes per playback operation. It targets twice the representation bitrate during preparation and recovery. Room audio uses 4–16 requests with bounded out-of-order completions. For concurrency, p95 can add at most one piece of playback time above RTT. This keeps a slow path's own queued transfers from filling every slot. The decoded buffer target uses the full delay estimate.
+
+Inventory probes sample distinct suppliers before retrying another socket to the same peer. Grants and payload checks remain connection-specific. Missing pieces retain a weak reference to the fetch across retries, so canceling a fetch releases its priority even between retries. A signed member can supply audio after route repair even if the route was down when metadata resolved. Online decoders keep 20 seconds of consumed audio for late listeners. When fresh inventory shows the opening has expired and covers the current room position, a stalled listener can use one of its two rebases after two seconds. A donor still decoding toward a future request does not trigger that shortcut.
 
 A stalled earliest piece may have one concurrent duplicate. Only the first valid result contributes to useful throughput. After three seconds of shortfall, falling coverage or two seconds without progress, the client can add one path per supplier and up to two extra paths in total. Dials use distinct direct addresses and ranked circuits. Active parallel delivery protects the relay during direct promotion. Retire surplus paths after 30 seconds of spare capacity and a proven alternative, keeping the ten-second handoff grace.
 

@@ -8,6 +8,18 @@ const cache = { ...song, status: "preparing", buffered_from_ms: 0, buffered_unti
 const send = (room, type, payload) => updatePlayback(room, { type, payload });
 const range = (room) => cacheRangeForPlayback(visibleCache(room));
 
+test("a local audio failure retains the room title until idle or the next session", () => {
+  const room = send({ playback: song, playbackCache: cache }, "playback", null);
+  const failed = send(room, "playback_unavailable", { ...song, title: "Room song" });
+  assert.equal(failed.unavailablePlayback.title, "Room song");
+  assert.equal(failed.playback, null);
+  assert.equal(visibleCache(failed), null);
+  assert.equal(send(failed, "playback", null).unavailablePlayback, null);
+  const next = send(failed, "playback", { ...song, session_id: "s2" });
+  assert.equal(next.unavailablePlayback, null);
+  assert.equal(send(next, "playback_unavailable", song), next);
+});
+
 test("decoded samples show before commit and survive idle ticks and both commit orders", () => {
   let state = send({}, "playback_buffer", start);
   state = send(state, "playback_cache", cache);

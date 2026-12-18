@@ -112,6 +112,19 @@ Keep their real libp2p transports and run the full suite with both decoder confi
 - Enqueue always appends to the queue and does not require a vote. Keep the
   Tauri command's `position` field compatible, but do not give it behavior
   unless the product rule changes.
+- Preserve requester append history across removals and consumption. Merge
+  unseen adds by item ID, use the queue digest to repair equal-version forks,
+  and request a missing queue head when a prepare arrives before its add.
+  Run `cargo test --lib --locked queue_input_delegated_netease` to exercise
+  assisted lookup, blocked playback, peer audio, quorum and seek together.
+- Carry the playback revision across leadership changes. Order same-revision
+  samples by leader issue time. Network delay must never rewind that timeline.
+  Only the coordinator commits EOF. Keep unavailable room metadata separate
+  from the local player and clear it on idle, room change or a new session.
+- Probe distinct suppliers before reusing parallel sockets. Link missing
+  pieces to live fetches across retries and discard canceled demand after
+  seeks. Keep 20 seconds of online donor history. Use later donor windows
+  only to speed up bounded catch-up at the current room position.
 - Queue move always requires a vote. Queue remove is direct only for the peer
   that requested that queue item. Other peers need a majority including an
   independent ballot. Bind desktop removal to the displayed item ID.

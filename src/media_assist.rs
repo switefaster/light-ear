@@ -22,7 +22,14 @@ impl Inventory {
                 .any(|[a, b]| a <= i && i < b)
     }
 }
-struct Answer(Inbound, Channel, PeerId, Descriptor, Inventory);
+struct Answer {
+    id: Inbound,
+    channel: Channel,
+    peer: PeerId,
+    descriptor: Descriptor,
+    assist_index: Option<u64>,
+    inventory: Inventory,
+}
 struct Extra {
     peer: PeerId,
     opened: Instant,
@@ -66,6 +73,25 @@ impl Default for Access {
     }
 }
 impl Access {
+    fn grant_if_available(
+        &mut self,
+        id: ConnectionId,
+        root: Root,
+        index: u64,
+        inventory: &mut Inventory,
+    ) {
+        if !inventory.covers(index) {
+            return;
+        }
+        // Disk replies may arrive together. Allocate at reply time, after
+        // checking the actual range and the live membership, never on a miss.
+        if !self.grants.contains_key(&id) && self.grants.len() >= 2 {
+            inventory.busy = true;
+            return;
+        }
+        self.grants.insert(id, (root, Instant::now()));
+    }
+
     pub(super) fn granted(&self, id: ConnectionId, root: Root) -> bool {
         self.grants
             .get(&id)
@@ -94,6 +120,8 @@ impl Access {
         if self.queries.remove(&id).is_none() {
             return false;
         }
+        self.hints.remove(&id.0);
+        self.assisting.remove(&id.0);
         self.cooldown
             .insert(id.0, Instant::now() + Duration::from_secs(30));
         true
@@ -108,15 +136,37 @@ impl Access {
                 return "advertised";
             }
             if h.busy {
-                return "busy";
-            }
-            if h.decoded.is_some() || h.cached.is_some() {
+                if status != "outside_range" {
+                    status = "busy";
+                }
+            } else if h.decoded.is_some() || h.cached.is_some() {
                 status = "outside_range"
             } else if status == "unknown" {
                 status = "unavailable"
             }
         }
         status
+    }
+    /// Identify an expired opening, not a request ahead of the donor's decoder.
+    /// The player alone decides when to rebase and always uses the room clock.
+    pub(super) fn later_window(&self, root: Root, at: u64) -> Option<[u64; 2]> {
+        let mut window: Option<[u64; 2]> = None;
+        for (time, _, r, h) in self.hints.values() {
+            if *r != root || time.elapsed() >= Duration::from_secs(4) || h.busy {
+                continue;
+            }
+            if h.covers(at) {
+                return None;
+            }
+            if let Some([from, end]) = h.decoded
+                && from > at
+                && from < end
+                && window.is_none_or(|[_, previous]| end > previous)
+            {
+                window = Some([from, end]);
+            }
+        }
+        window
     }
     pub(super) fn supports_opus(&self, root: Root, at: u64) -> bool {
         self.hints.values().any(|(t, _, r, h)| {
@@ -152,7 +202,6 @@ impl Network {
             .last_query
             .get(&id.0)
             .is_some_and(|t| now - *t < Duration::from_millis(500))
-            || (r.assist && !access.grants.contains_key(&id.0) && access.grants.len() >= 2)
         {
             let _ = self
                 .inner
@@ -162,9 +211,6 @@ impl Network {
             return;
         }
         access.last_query.insert(id.0, now);
-        if r.assist {
-            access.grants.insert(id.0, (r.d.info.root, now));
-        }
         let Some(slot) = self.media.disk_slots.clone().try_acquire_owned().ok() else {
             return;
         };
@@ -186,25 +232,48 @@ impl Network {
                 upload_limited,
                 opus: decoded.is_some(),
             };
-            let _ = tx.try_send(Answer(id, ch, peer, r.d, answer));
+            let _ = tx.try_send(Answer {
+                id,
+                channel: ch,
+                peer,
+                descriptor: r.d,
+                assist_index: r.assist.then_some(r.i),
+                inventory: answer,
+            });
         });
     }
     pub(super) fn send_probe_replies(&mut self) {
-        while let Ok(Answer(id, ch, peer, d, h)) = self.media.access.rx.try_recv() {
-            if self.media_authorized(&d)
-                && (self.assist_allowed(peer, &d)
-                    || (0..2).any(|l| self.media_admits(&d.info.room, l, &peer)))
-            {
-                let piece = serde_json::to_vec(&h).ok().map(|bytes| Piece {
-                    bytes,
-                    proof: vec![],
-                });
-                let _ = self
-                    .inner
-                    .behaviour_mut()
-                    .media
-                    .send_response(id.0, ch, piece);
+        while let Ok(Answer {
+            id,
+            channel,
+            peer,
+            descriptor: d,
+            assist_index,
+            mut inventory,
+        }) = self.media.access.rx.try_recv()
+        {
+            if !channel.is_open() || !self.media_authorized(&d) {
+                continue;
             }
+            if let Some(index) = assist_index {
+                if !self.assist_allowed(peer, &d) {
+                    continue;
+                }
+                self.media
+                    .access
+                    .grant_if_available(id.0, d.info.root, index, &mut inventory);
+            } else if !(0..2).any(|l| self.media_admits(&d.info.room, l, &peer)) {
+                continue;
+            }
+            let piece = serde_json::to_vec(&inventory).ok().map(|bytes| Piece {
+                bytes,
+                proof: vec![],
+            });
+            let _ = self
+                .inner
+                .behaviour_mut()
+                .media
+                .send_response(id.0, channel, piece);
         }
     }
     pub(super) fn probe_response(&mut self, p: PeerId, id: Out, reply: Option<&Piece>) -> bool {
@@ -225,10 +294,20 @@ impl Network {
             if off_tree && h.covers(key.2) {
                 self.media.access.assisting.insert(id.0, p);
             } else if off_tree {
+                // An expired window must not occupy an assistance slot for
+                // another lease while a different supplier has the piece.
+                if self.media.pressure(id.0) == 0 {
+                    self.media.access.assisting.remove(&id.0);
+                }
+                let retry = if h.decoded.is_some() || h.busy {
+                    Duration::from_secs(2)
+                } else {
+                    LEASE
+                };
                 self.media
                     .access
                     .cooldown
-                    .insert(id.0, Instant::now() + LEASE);
+                    .insert(id.0, Instant::now() + retry);
             }
             self.media
                 .access
@@ -440,30 +519,53 @@ impl Network {
             {
                 continue;
             }
-            for &id in links.keys() {
-                let a = &self.media.access;
-                if a.cooldown.get(&id).is_some_and(|t| *t > now)
-                    || a.queries.keys().any(|k| k.0 == id)
-                {
-                    continue;
-                }
-                if off_tree
-                    && !a.assisting.contains_key(&id)
-                    && a.assisting.len()
-                        + a.queries.values().filter(|e| e.2).count()
-                        + queries
-                            .iter()
-                            .filter(|q: &&(PeerId, ConnectionId, usize, bool)| q.3)
-                            .count()
-                        >= 2
-                {
-                    continue;
-                }
-                queries.push((peer, id, lane.unwrap_or(0), off_tree));
+            // Inventory belongs to a supplier. Five sockets to one peer must
+            // not exhaust the probe budget or both off-tree assistance slots.
+            let a = &self.media.access;
+            if a.queries.values().any(|q| q.0 == peer)
+                || a.hints.iter().any(|(id, (_, p, root, _))| {
+                    *p == peer
+                        && *root == d.info.root
+                        && a.cooldown.get(id).is_some_and(|t| *t > now)
+                })
+            {
+                continue;
             }
+            let existing = a
+                .assisting
+                .iter()
+                .find_map(|(id, p)| (*p == peer).then_some(*id));
+            let Some(&id) = links
+                .keys()
+                .filter(|id| !a.cooldown.get(id).is_some_and(|t| *t > now))
+                .filter(|&&id| !off_tree || existing.is_none_or(|old| old == id))
+                .min_by_key(|&&id| (self.balance.estimate(id, self.media.pressure(id), 0), id))
+            else {
+                continue;
+            };
+            queries.push((peer, id, lane.unwrap_or(0), off_tree));
         }
-        queries.sort_by_key(|q| q.3);
+        queries.sort_by_key(|&(peer, id, _, off_tree)| {
+            (
+                off_tree,
+                !self.media.access.assisting.contains_key(&id),
+                self.media.access.hints.get(&id).map(|h| h.0),
+                peer,
+            )
+        });
         for (peer, id, lane, assist) in queries.into_iter().take(8) {
+            let a = &self.media.access;
+            if assist
+                && !a.assisting.contains_key(&id)
+                && a.assisting.len()
+                    + a.queries
+                        .values()
+                        .filter(|e| e.2 && !a.assisting.values().any(|p| *p == e.0))
+                        .count()
+                    >= 2
+            {
+                continue;
+            }
             let req = Request {
                 d: d.clone(),
                 i,
@@ -593,5 +695,64 @@ impl Network {
             }
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn five_missed_circuit_probes_do_not_take_the_two_supplier_slots() {
+        let mut access = Access::default();
+        let root = [3; 32];
+        let mut inventory = Inventory {
+            decoded: Some([3000, 7000]),
+            ..Default::default()
+        };
+        for id in 1..=5 {
+            access.grant_if_available(ConnectionId::new_unchecked(id), root, 1000, &mut inventory);
+        }
+        assert!(access.grants.is_empty());
+        for id in 1..=3 {
+            let connection = ConnectionId::new_unchecked(id);
+            access.grant_if_available(connection, root, 4000, &mut inventory);
+            assert_eq!(access.granted(connection, root), id <= 2);
+            assert!(!access.granted(connection, [0; 32]));
+        }
+        assert!(inventory.busy);
+        assert_eq!(access.grants.len(), 2);
+    }
+
+    #[test]
+    fn only_a_fresh_supplier_window_can_signal_a_missed_opening() {
+        let mut access = Access::default();
+        let peer = libp2p::identity::Keypair::generate_ed25519()
+            .public()
+            .to_peer_id();
+        let key = ("room".to_string(), [7; 32], 1000);
+        let id = ConnectionId::new_unchecked(1);
+        access.hints.insert(
+            id,
+            (
+                Instant::now(),
+                peer,
+                key.1,
+                Inventory {
+                    decoded: Some([5000, 25000]),
+                    ..Default::default()
+                },
+            ),
+        );
+        assert_eq!(access.availability(&key), "outside_range");
+        assert_eq!(access.later_window(key.1, key.2), Some([5000, 25000]));
+        assert_eq!(access.later_window(key.1, 30000), None);
+        assert_eq!(access.later_window([0; 32], key.2), None);
+        access.hints.get_mut(&id).unwrap().3.cached = Some([0, 2000]);
+        assert_eq!(access.availability(&key), "advertised");
+        assert_eq!(access.later_window(key.1, key.2), None);
+        access.hints.get_mut(&id).unwrap().3.cached = None;
+        access.hints.get_mut(&id).unwrap().0 -= Duration::from_secs(5);
+        assert_eq!(access.later_window(key.1, key.2), None);
     }
 }

@@ -9,9 +9,12 @@ export function visibleCache({ playbackBuffer, playback, playbackCache }) {
 export function updatePlayback(room, { type, payload }) {
   switch (type) {
     case "playback": {
-      const next = { ...room, playback: payload };
+      const next = { ...room, playback: payload, unavailablePlayback: null };
       return { ...next, playbackCache: visibleCache(next) };
     }
+    case "playback_unavailable":
+      if (room.playback && !matches(payload, room.playback)) return room;
+      return { ...room, playback: null, playbackCache: null, unavailablePlayback: payload };
     case "playback_buffer": {
       // Clearing preparation and committing playback arrive as separate events.
       // Preserve the decoded window across that gap, including a complete short song.

@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use libp2p::PeerId;
@@ -31,7 +31,9 @@ pub(crate) struct MusicState {
     pub(crate) queue: VecDeque<QueueItem>,
     pub(crate) queue_version: u64,
     pub(crate) queue_updated_at: i64,
+    observed_adds: BTreeMap<String, i64>,
     pub(crate) playback_version: u64,
+    pub(crate) waiting_for_leader: bool,
     pub(crate) active_vote: Option<ActiveVote>,
     pub(crate) playback_phase: PlaybackPhase,
 }
@@ -70,6 +72,7 @@ pub(crate) enum VoteResolution {
 #[derive(Debug, Clone)]
 pub(crate) struct RemoteQueueApply {
     pub(crate) state: QueueState,
+    pub(crate) merged: bool,
     pub(crate) invalidated_vote: Option<VoteInvalidation>,
 }
 
@@ -150,15 +153,25 @@ impl MusicState {
             updated_at_micros: self.queue_updated_at,
             updated_by: local_peer_id.to_string(),
             items: self.queue.iter().cloned().collect(),
+            observed_adds: Some(self.observed_adds.clone()),
         }
     }
 
     pub(crate) fn mark_queue_changed(&mut self, updated_at_micros: i64) {
         self.queue_version = self.queue_version.saturating_add(1);
-        self.queue_updated_at = updated_at_micros;
+        self.queue_updated_at = updated_at_micros.max(self.queue_updated_at.saturating_add(1));
+    }
+
+    pub(crate) fn next_append_time(&self, requester: &str, now: i64) -> i64 {
+        self.observed_adds
+            .get(requester)
+            .map_or(now, |last| now.max(last.saturating_add(1)))
     }
 
     pub(crate) fn append_queue_item(&mut self, item: QueueItem) -> usize {
+        self.observed_adds
+            .insert(item.requested_by.clone(), item.added_at_micros);
+        bound_append_history(&mut self.observed_adds);
         let index = self.queue.len();
         self.queue.push_back(item);
         index
@@ -177,12 +190,96 @@ impl MusicState {
 
     pub(crate) fn apply_remote_queue_state(
         &mut self,
-        state: QueueState,
+        mut state: QueueState,
     ) -> Option<RemoteQueueApply> {
-        if !should_apply_queue_state(self.queue_version, self.queue_updated_at, &state) {
+        let newer = should_apply_queue_state(self.queue_version, self.queue_updated_at, &state);
+        let mut merged = false;
+        if let Some(remote) = &state.observed_adds {
+            if remote.len() > crate::directory::MAX_PEERS
+                || remote.keys().any(|key| key.len() > 128)
+            {
+                return None;
+            }
+            // Each requester serializes imports and online lookups. An absent
+            // item is a removal only if that replica has seen the append.
+            let remote_ids: HashSet<_> = state.items.iter().map(|q| &q.item_id).collect();
+            let local_ids: HashSet<_> = self.queue.iter().map(|q| &q.item_id).collect();
+            if remote_ids.len() != state.items.len() {
+                return None;
+            }
+            let local = self.queue.iter().filter(|q| {
+                remote_ids.contains(&q.item_id)
+                    || remote
+                        .get(&q.requested_by)
+                        .is_none_or(|at| *at < q.added_at_micros)
+            });
+            let incoming = state.items.iter().filter(|q| {
+                local_ids.contains(&q.item_id)
+                    || self
+                        .observed_adds
+                        .get(&q.requested_by)
+                        .is_none_or(|at| *at < q.added_at_micros)
+            });
+            let prefer_remote = newer
+                || ((state.version, state.updated_at_micros)
+                    == (self.queue_version, self.queue_updated_at)
+                    && state
+                        .items
+                        .iter()
+                        .map(|q| &q.item_id)
+                        .cmp(self.queue.iter().map(|q| &q.item_id))
+                        .is_gt());
+            // Keep the winning move/order, then append unseen requests once.
+            let items: Vec<_> = if prefer_remote {
+                incoming
+                    .chain(local.filter(|q| !remote_ids.contains(&q.item_id)))
+                    .cloned()
+                    .collect()
+            } else {
+                local
+                    .chain(incoming.filter(|q| !local_ids.contains(&q.item_id)))
+                    .cloned()
+                    .collect()
+            };
+            let mut observed = self.observed_adds.clone();
+            for (peer, &at) in remote {
+                let t = observed.entry(peer.clone()).or_insert(at);
+                *t = (*t).max(at);
+            }
+            bound_append_history(&mut observed);
+            let ids = items.iter().map(|q| &q.item_id);
+            if !newer
+                && observed == self.observed_adds
+                && ids.clone().eq(self.queue.iter().map(|q| &q.item_id))
+            {
+                return None;
+            }
+            merged = !prefer_remote
+                || &observed != remote
+                || !ids.eq(state.items.iter().map(|q| &q.item_id));
+            if merged {
+                state.version = state.version.max(self.queue_version).saturating_add(1);
+                state.updated_at_micros = state
+                    .updated_at_micros
+                    .max(self.queue_updated_at)
+                    .saturating_add(1);
+            }
+            self.observed_adds = observed;
+            state.items = items;
+        } else if !newer {
             return None;
+        } else {
+            // Legacy senders provided a complete snapshot without append history.
+            for item in &state.items {
+                let at = self
+                    .observed_adds
+                    .entry(item.requested_by.clone())
+                    .or_default();
+                *at = (*at).max(item.added_at_micros);
+            }
+            bound_append_history(&mut self.observed_adds);
         }
-
+        state.observed_adds = Some(self.observed_adds.clone());
         self.queue = VecDeque::from(state.items.clone());
         self.queue_version = state.version;
         self.queue_updated_at = state.updated_at_micros;
@@ -190,6 +287,7 @@ impl MusicState {
 
         Some(RemoteQueueApply {
             state,
+            merged,
             invalidated_vote,
         })
     }
@@ -382,6 +480,8 @@ impl MusicState {
     }
 
     pub(crate) fn set_playback_state(&mut self, state: PlaybackState) -> Option<VoteInvalidation> {
+        self.playback_version = self.playback_version.max(state.state_version);
+        self.waiting_for_leader = false;
         let invalidated = self.invalidate_playback_vote_if_track_changes(&state);
         if state.track.is_some() {
             self.playback_phase = PlaybackPhase::Active(state);
@@ -400,6 +500,7 @@ impl MusicState {
         }
 
         let invalidated = self.invalidate_playback_vote("playback changed during vote");
+        self.waiting_for_leader = false;
         self.playback_phase = PlaybackPhase::Idle { state: None };
         invalidated
     }
@@ -409,6 +510,7 @@ impl MusicState {
         local_peer_id: PeerId,
         now_micros: i64,
     ) -> PlaybackState {
+        self.waiting_for_leader = false;
         self.playback_version = self.playback_version.saturating_add(1);
         let state = PlaybackState {
             session_id: format!("{local_peer_id}:{now_micros}:idle"),
@@ -433,6 +535,7 @@ impl MusicState {
         actor_peer_id: PeerId,
         vote_micros: i64,
     ) -> PlaybackState {
+        self.waiting_for_leader = false;
         let version = self.vote_playback_version(vote_micros);
         let state = PlaybackState {
             session_id: format!("{actor_peer_id}:{vote_micros}:idle"),
@@ -545,13 +648,19 @@ impl MusicState {
         update: impl FnOnce(&mut PlaybackState, u64),
     ) -> Option<PlaybackState> {
         self.playback_state()?;
+        self.waiting_for_leader = false;
         let state = self.playback_state_mut()?;
         update(state, version);
         Some(state.clone())
     }
 
     fn vote_playback_version(&mut self, vote_micros: i64) -> u64 {
-        let version = u64::try_from(vote_micros).unwrap_or(0);
+        // A proposer's clock can lag behind the previous vote. Advance from
+        // the shared revision, never a device's private preparation counter.
+        let floor = self
+            .playback_state()
+            .map_or(0, |s| s.state_version.saturating_add(1));
+        let version = u64::try_from(vote_micros).unwrap_or(0).max(floor);
         self.playback_version = self.playback_version.max(version);
         version
     }
@@ -813,6 +922,22 @@ pub(crate) fn describe_vote_action(action: &VoteAction, queue: &VecDeque<QueueIt
     }
 }
 
+fn bound_append_history(observed: &mut BTreeMap<String, i64>) {
+    if observed.len() > crate::directory::MAX_PEERS {
+        let mut by_time = observed
+            .iter()
+            .map(|(peer, at)| (*at, peer.clone()))
+            .collect::<Vec<_>>();
+        by_time.sort_unstable();
+        for (_, peer) in by_time
+            .into_iter()
+            .take(observed.len() - crate::directory::MAX_PEERS)
+        {
+            observed.remove(&peer);
+        }
+    }
+}
+
 pub(crate) fn should_apply_queue_state(
     local_version: u64,
     local_updated_at: i64,
@@ -832,32 +957,53 @@ pub(crate) fn is_queue_state_newer(
     local_version: u64,
     local_updated_at: i64,
 ) -> bool {
-    candidate_updated_at > local_updated_at
-        || (candidate_updated_at == local_updated_at && candidate_version > local_version)
+    (candidate_version, candidate_updated_at) > (local_version, local_updated_at)
 }
 
 pub(crate) fn should_apply_playback_state(
     current: Option<&PlaybackState>,
     next: &PlaybackState,
+    ordered: bool,
 ) -> bool {
     let Some(current) = current else {
         return true;
     };
 
-    let current_key = playback_order_key(current);
-    let next_key = playback_order_key(next);
-    if next_key != current_key {
-        return next_key > current_key;
+    // Legacy coordinators could reset the revision when taking over. Only
+    // use the old timestamp comparison across their timeline boundaries.
+    if !ordered
+        && (current.session_id != next.session_id || current.leader_peer_id != next.leader_peer_id)
+    {
+        // Older followers could synthesize an idle snapshot at local EOF.
+        // An actual legacy skip by another actor carries the vote timestamp
+        // as its revision. A normal stop comes from the current leader.
+        if current.track.is_some()
+            && next.track.is_none()
+            && current.leader_peer_id != next.leader_peer_id
+            && u64::try_from(next.issued_at_micros).ok() != Some(next.state_version)
+        {
+            return false;
+        }
+        return next.issued_at_micros > current.issued_at_micros;
     }
-
-    current.track.as_ref().map(|track| &track.track_id)
-        == next.track.as_ref().map(|track| &track.track_id)
-        && current.leader_peer_id == next.leader_peer_id
-        && (current.position_ms != next.position_ms || current.playing != next.playing)
+    // A commit/seek changes the revision. Clock samples within that revision
+    // already carry the sender's issue time, independently of the gossip lane.
+    if current.state_version != next.state_version {
+        return next.state_version > current.state_version;
+    }
+    if current.leader_peer_id != next.leader_peer_id {
+        return next.leader_peer_id > current.leader_peer_id;
+    }
+    current.session_id == next.session_id
+        && current.track.as_ref().map(|track| &track.track_id)
+            == next.track.as_ref().map(|track| &track.track_id)
+        && current.playing == next.playing
+        && next.issued_at_micros > current.issued_at_micros
 }
 
 pub(crate) fn normalize_remote_playback_state(
     state: &PlaybackState,
+    current: Option<&PlaybackState>,
     received_at_micros: i64,
 ) -> PlaybackState {
     let mut normalized = state.clone();
@@ -870,6 +1016,21 @@ pub(crate) fn normalize_remote_playback_state(
     };
 
     normalized.anchor_time_micros = received_at_micros.saturating_add(start_delay_micros);
+    // Variable network delay can put even a *newer* sample behind our
+    // extrapolated clock. Keep the earlier anchor until a real transition.
+    if let Some(previous) = current.filter(|p| {
+        p.playing
+            && state.playing
+            && p.state_version == state.state_version
+            && p.session_id == state.session_id
+            && p.leader_peer_id == state.leader_peer_id
+    }) {
+        let position = playback_position_ms(previous, received_at_micros);
+        if normalized.position_ms <= position {
+            normalized.position_ms = previous.position_ms;
+            normalized.anchor_time_micros = previous.anchor_time_micros;
+        }
+    }
     normalized
 }
 
@@ -883,14 +1044,6 @@ pub(crate) fn playback_position_ms(state: &PlaybackState, now_micros: i64) -> u6
     };
 
     clamp_playback_position_ms(state, position_ms)
-}
-
-fn playback_order_key(state: &PlaybackState) -> (i64, u64, &str) {
-    (
-        state.issued_at_micros,
-        state.state_version,
-        state.leader_peer_id.as_str(),
-    )
 }
 
 fn playback_duration_ms(state: &PlaybackState) -> Option<u64> {
@@ -960,6 +1113,7 @@ mod tests {
             updated_at_micros,
             updated_by: "remote".to_string(),
             items,
+            observed_adds: None,
         }
     }
 
@@ -999,9 +1153,125 @@ mod tests {
     }
 
     #[test]
-    fn queue_state_newer_uses_timestamp_then_version() {
-        assert!(is_queue_state_newer(1, 101, 99, 100));
-        assert!(!is_queue_state_newer(99, 100, 1, 101));
+    fn delayed_samples_and_jitter_do_not_rewind_but_a_seek_can() {
+        let leader = peer_id();
+        let previous = playback_state(leader, leader, "one", true, 10_000, 1_000_000, 60_000);
+        let mut next = previous.clone();
+        next.position_ms = 11_000;
+        assert!(!should_apply_playback_state(Some(&previous), &next, true));
+        next.issued_at_micros = 2_000_000;
+        next.anchor_time_micros = next.issued_at_micros;
+        assert!(should_apply_playback_state(Some(&previous), &next, true));
+        let current = normalize_remote_playback_state(&next, Some(&previous), 4_000_000);
+        assert_eq!(playback_position_ms(&current, 4_000_000), 13_000);
+        assert!(!should_apply_playback_state(
+            Some(&current),
+            &previous,
+            true
+        ));
+        next.state_version += 1;
+        next.position_ms = 300;
+        assert!(should_apply_playback_state(Some(&current), &next, true));
+        let seek = normalize_remote_playback_state(&next, Some(&current), 4_500_000);
+        assert_eq!(playback_position_ms(&seek, 4_500_000), 300);
+        let mut old = previous;
+        old.issued_at_micros = 30_000_000;
+        assert!(!should_apply_playback_state(Some(&seek), &old, true));
+    }
+
+    #[test]
+    fn old_follower_idle_snapshot_cannot_stop_the_room_but_a_skip_can() {
+        let mut follower = MusicState::new();
+        let leader = peer_id();
+        let actor = peer_id();
+        let playing = playback_state(leader, leader, "one", true, 0, 1000, 60000);
+        let local_eof = follower.stop_current_playback(actor, 2000);
+        assert!(!should_apply_playback_state(
+            Some(&playing),
+            &local_eof,
+            false
+        ));
+        let skip = follower.stop_current_playback_for_vote(actor, 3000);
+        assert!(should_apply_playback_state(Some(&playing), &skip, false));
+    }
+
+    #[test]
+    fn coordinator_inherits_remote_revision_across_clock_skew_and_eof() {
+        let mut music = MusicState::new();
+        let owner = peer_id();
+        let mut active = playback_state(owner, owner, "one", true, 0, 1_000, 60_000);
+        active.state_version = 9000;
+        music.set_playback_state(active.clone());
+        music.waiting_for_leader = true;
+        assert!(!music.can_start_next());
+        let idle = music.stop_current_playback_for_vote(peer_id(), 100);
+        assert_eq!(idle.state_version, 9001);
+        assert!(!music.waiting_for_leader);
+        assert!(should_apply_playback_state(Some(&active), &idle, true));
+        assert!(!should_apply_playback_state(Some(&idle), &active, true));
+        let legacy = playback_state(owner, owner, "two", true, 0, 2_000, 60_000);
+        assert!(should_apply_playback_state(Some(&idle), &legacy, false));
+        let next = music.stop_current_playback(owner, 101);
+        assert_eq!(next.state_version, 9002);
+    }
+
+    fn append(m: &mut MusicState, id: &str, requester: &str, now: i64) {
+        let mut item = queue_item(id);
+        item.requested_by = requester.into();
+        item.added_at_micros = m.next_append_time(requester, now);
+        m.append_queue_item(item);
+        m.mark_queue_changed(now);
+    }
+
+    #[test]
+    fn simultaneous_queue_appends_converge_even_with_equal_summary_clocks() {
+        let (mut a, mut b) = (MusicState::new(), MusicState::new());
+        append(&mut a, "a", "alice", 100);
+        append(&mut b, "b", "bob", 100);
+        let (left, right) = (a.queue_state(peer_id()), b.queue_state(peer_id()));
+        assert!(a.apply_remote_queue_state(right).unwrap().merged);
+        assert!(b.apply_remote_queue_state(left).unwrap().merged);
+        assert_eq!(a.queue.len(), 2);
+        assert!(
+            a.queue
+                .iter()
+                .map(|q| &q.item_id)
+                .eq(b.queue.iter().map(|q| &q.item_id))
+        );
+        assert!(
+            a.apply_remote_queue_state(b.queue_state(peer_id()))
+                .is_none()
+        );
+        assert!(
+            b.apply_remote_queue_state(a.queue_state(peer_id()))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn queue_consumption_preserves_unseen_add_and_rejects_old_snapshot() {
+        let (mut a, mut b) = (MusicState::new(), MusicState::new());
+        append(&mut a, "old", "alice", 100);
+        let stale = a.queue_state(peer_id());
+        b.apply_remote_queue_state(stale.clone()).unwrap();
+        a.pop_next_queue_item();
+        a.mark_queue_changed(20_000);
+        append(&mut b, "new", "bob", 20);
+        let (left, right) = (a.queue_state(peer_id()), b.queue_state(peer_id()));
+        a.apply_remote_queue_state(right).unwrap();
+        b.apply_remote_queue_state(left).unwrap();
+        for m in [&mut a, &mut b] {
+            assert_eq!(m.queue.len(), 1);
+            assert_eq!(m.queue[0].item_id, "new");
+            assert!(m.apply_remote_queue_state(stale.clone()).is_none());
+            assert_eq!(m.next_append_time("alice", 17), 101);
+        }
+    }
+
+    #[test]
+    fn queue_state_newer_uses_revision_before_wall_clock() {
+        assert!(!is_queue_state_newer(1, 101, 99, 100));
+        assert!(is_queue_state_newer(99, 100, 1, 101));
         assert!(is_queue_state_newer(2, 100, 1, 100));
         assert!(!is_queue_state_newer(1, 100, 1, 100));
 

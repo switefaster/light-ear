@@ -197,6 +197,7 @@ mod protocol_tests {
                 updated_at_micros: version as i64,
                 updated_by: d.info.owner.clone(),
                 items,
+                observed_adds: None,
             },
             nonce: 0,
         };
@@ -225,6 +226,7 @@ mod protocol_tests {
             "the bridge would fetch piece zero twice"
         );
         let playback = |version, playing: bool| WireMessage::PlaybackState {
+            ordered: true,
             state: PlaybackState {
                 session_id: "start".into(),
                 leader_peer_id: d.info.owner.clone(),
@@ -315,7 +317,7 @@ mod protocol_tests {
 }
 type Channel = rr::ResponseChannel<Option<Piece>>;
 enum Waiter {
-    Local(oneshot::Sender<Option<Piece>>, Instant),
+    Local(oneshot::Sender<Option<Piece>>, Instant, std::sync::Weak<()>),
     Remote(PeerId, Inbound, Channel, usize),
 }
 struct Flight {
@@ -423,7 +425,7 @@ pub(in crate::backend) struct Media {
     throttled: Option<Instant>,
     last_tx: u64,
     logged_audio: [u64; 2],
-    missing: std::collections::BTreeSet<u64>,
+    missing: std::collections::BTreeMap<u64, std::sync::Weak<()>>,
     waiting: Option<Instant>,
     foreground: Option<(String, local_audio::Hash)>,
     report_changed: bool,
@@ -527,7 +529,7 @@ impl Media {
             f.generation == generation
                 && f.winner.is_none()
                 && f.wait.iter().any(|w| match w {
-                    Waiter::Local(tx, _) => !tx.is_closed(),
+                    Waiter::Local(tx, ..) => !tx.is_closed(),
                     Waiter::Remote(_, _, ch, _) => ch.is_open(),
                 })
         })
@@ -720,7 +722,7 @@ impl Network {
         if n.retry {
             self.media.retries += 1
         }
-        self.media_begin(req, Waiter::Local(n.reply, n.started), None);
+        self.media_begin(req, Waiter::Local(n.reply, n.started, n.demand), None);
     }
     fn media_begin(&mut self, req: Request, w: Waiter, source: Option<player::BufferedSource>) {
         let key = req.d.key(req.i);
@@ -1006,7 +1008,7 @@ impl Network {
             && !f.tried.is_empty()
             && f.wait
                 .iter()
-                .any(|w| matches!(w, Waiter::Local(tx, _) if !tx.is_closed()))
+                .any(|w| matches!(w, Waiter::Local(tx, ..) if !tx.is_closed()))
         {
             let now = Instant::now();
             if let Some((peer, id)) = f.winner
@@ -1028,7 +1030,7 @@ impl Network {
         }
         for w in std::mem::take(&mut f.wait) {
             match w {
-                Waiter::Local(tx, requested) => {
+                Waiter::Local(tx, requested, demand) => {
                     if tx.is_closed() {
                         continue;
                     }
@@ -1059,12 +1061,13 @@ impl Network {
                             .push_back((Instant::now(), requested.elapsed().as_millis() as u64));
                     } else if p.is_none() && !f.req.speculative {
                         if self.media.missing.len() < 64 {
-                            self.media.missing.insert(key.2);
+                            self.media.missing.insert(key.2, demand);
                         }
-                        if self
-                            .media
-                            .waiting
-                            .is_none_or(|t| t.elapsed() > Duration::from_secs(8))
+                        if (!f.req.d.buffered() || self.media.delivery.ahead < 12_000)
+                            && self
+                                .media
+                                .waiting
+                                .is_none_or(|t| t.elapsed() > Duration::from_secs(8))
                         {
                             self.media.waiting = Some(Instant::now());
                             self.media
@@ -1075,6 +1078,9 @@ impl Network {
                                     .reference("source",format!("{:x?}",f.req.d.info.root))
                                     .label("track",&f.req.d.info.title)
                                     .field("piece",f.req.i)
+                                    .field("ahead_ms",self.media.delivery.ahead)
+                                    .field("peers_tried",f.tried.len())
+                                    .field("waiting_ms",requested.elapsed().as_millis() as u64)
                                     .field("availability",self.media.access.availability(key)));
                         }
                     }
@@ -1392,13 +1398,20 @@ impl Network {
             *self.media.client.policy.lock().unwrap() = Default::default();
             self.media.report_changed = true;
         }
-        let mut pending = self.media.waiting.is_some() && self.media.delivery.descriptor.is_some();
+        self.media
+            .missing
+            .retain(|_, demand| demand.strong_count() > 0);
+        if self.media.missing.is_empty() {
+            self.media.waiting = None;
+        }
+        let mut pending =
+            !self.media.missing.is_empty() && self.media.delivery.descriptor.is_some();
         let mut oldest = None;
         for (key, f) in &self.media.flights {
             if !f.req.speculative
                 && f.wait
                     .iter()
-                    .any(|w| matches!(w,Waiter::Local(tx,_) if !tx.is_closed()))
+                    .any(|w| matches!(w,Waiter::Local(tx,..) if !tx.is_closed()))
             {
                 pending = true;
                 self.media.delivery.begin(&f.req.d);
@@ -1419,7 +1432,7 @@ impl Network {
                 && self.media.flights[&r.key]
                     .wait
                     .iter()
-                    .any(|w| matches!(w,Waiter::Local(tx,_) if !tx.is_closed()))
+                    .any(|w| matches!(w,Waiter::Local(tx,..) if !tx.is_closed()))
             {
                 rtt = rtt.max(self.balance.latency(*id).unwrap_or(0));
                 outstanding += r.bytes;
@@ -1429,7 +1442,8 @@ impl Network {
         let first = self
             .media
             .missing
-            .first()
+            .keys()
+            .next()
             .copied()
             .into_iter()
             .chain(
@@ -1440,7 +1454,7 @@ impl Network {
                         !f.req.speculative
                             && f.wait
                                 .iter()
-                                .any(|w| matches!(w,Waiter::Local(tx,_) if !tx.is_closed()))
+                                .any(|w| matches!(w,Waiter::Local(tx,..) if !tx.is_closed()))
                     })
                     .map(|(k, _)| k.2),
             )
@@ -1452,6 +1466,10 @@ impl Network {
             .is_some_and(|t| now - t < Duration::from_secs(2));
         let d = &mut self.media.delivery;
         let mut policy = d.policy();
+        if d.assist && d.descriptor.as_ref().is_some_and(|desc| desc.buffered()) {
+            policy.later_window =
+                first.and_then(|at| self.media.access.later_window(policy.root, at));
+        }
         if d.needs_opus(now)
             && first.is_some_and(|i| self.media.access.supports_opus(policy.root, i))
             && let Some(desc) = d.descriptor.as_ref()
@@ -1532,7 +1550,7 @@ impl Network {
         self.send_probe_replies();
         self.media.flights.retain(|_, f| {
             f.wait.retain(|w| match w {
-                Waiter::Local(tx, _) => !tx.is_closed(),
+                Waiter::Local(tx, ..) => !tx.is_closed(),
                 Waiter::Remote(_, _, ch, _) => ch.is_open(),
             });
             !f.wait.is_empty()

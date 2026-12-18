@@ -680,7 +680,7 @@ async fn run_network_with_output(
             }
             _ = overlay_tick.tick() => {
                 swarm.tick(&ui).await;
-                local_media.has_room_peers = swarm.listeners_in_room().len() > 1;
+                local_media.has_room_peers = swarm.members().len() > 1;
                 if let Some(old) = buffer_coordinator.active().filter(|op| {
                     should_take_over_preparation(&swarm, op)
                 }).cloned() && let Some(mut item) = queue_item_from_playback_state(&old.state)
@@ -831,11 +831,12 @@ async fn run_network_with_output(
                             swarm.media.register_source(d.clone(),source);
                         }
 
+                        let added_at_micros = music.next_append_time(&local_peer_id.to_string(), current_timestamp_micros());
                         let item = QueueItem {
-                            item_id: new_queue_item_id(local_peer_id, &track.track_id),
+                            item_id: new_queue_item_id(local_peer_id, &track.track_id, added_at_micros),
                             track,
                             requested_by: local_peer_id.to_string(),
-                            added_at_micros: current_timestamp_micros(),
+                            added_at_micros,
                         };
                         let added = Event::queued(&item.track.title, &item.item_id, music.queue.len() + 1);
                         music.append_queue_item(item);
@@ -1763,7 +1764,10 @@ async fn run_network_with_output(
                 let mut finished_current = None;
                 if let Some(state) = music.playback_state().cloned() {
                     let now = current_timestamp_micros();
-                    if playback_state_uses_failed_audio_session(&failed_audio_sessions, &state) || !should_sync_player_to_playback_state(&buffer_coordinator, &state) {
+                    if music.waiting_for_leader
+                        || playback_state_uses_failed_audio_session(&failed_audio_sessions, &state)
+                        || !should_sync_player_to_playback_state(&buffer_coordinator, &state)
+                    {
                         continue;
                     }
                     if let Err(err) = sync_loaded_player_to_state(&mut audio_player, &state, now) {
@@ -1866,12 +1870,13 @@ async fn run_network_with_output(
                                 "This device reached the end of the track and is waiting for the leader.",
                             );
                             let ended = describe_playback(ended, music.playback_state(), &audio_player);
-                            if let Some(player) = audio_player.as_mut() {
-                                player.stop();
+                            // A follower's EOF is not an idle commit. Keep the
+                            // room session (and its donor window) until the
+                            // leader advances or we take over after route loss.
+                            music.waiting_for_leader = true;
+                            if let Some(state) = music.playback_state() {
+                                send_playback_view(&ui, state).await;
                             }
-                            let state =
-                                music.stop_current_playback(local_peer_id, current_timestamp_micros());
-                            send_playback_view(&ui, &state).await;
                             send_status(&ui, ended).await;
                         }
                     }
@@ -1881,6 +1886,11 @@ async fn run_network_with_output(
                 let targets = PublishTargets {
                     rendezvous_nodes: &rendezvous_nodes,
                 };
+                // The one-shot stop may have been lost on either tree. Replay
+                // the original revision without making a stale idle newer.
+                if let Some(idle) = music.playback_state().filter(|s| s.track.is_none()) {
+                    publish_playback_state_if_local_source(&mut swarm, &topic, &targets, idle, local_peer_id)?;
+                }
                 if let Err(err) = publish_sync_summary(
                     &mut swarm,
                     &topic,
@@ -1938,7 +1948,7 @@ async fn run_network_with_output(
                                 state.position_ms = playback_position_ms(state, now);
                                 state.anchor_time_micros = now;
                             }
-                            state.issued_at_micros = now;
+                            state.issued_at_micros = now.max(state.issued_at_micros.saturating_add(1));
                             state_to_publish = Some(state.clone());
                         }
                     }
@@ -3242,6 +3252,14 @@ fn publish_presence_and_history(
     publish_history_summary(swarm, topic, targets, local_peer_id, history)
 }
 
+fn queue_digest(queue: &VecDeque<QueueItem>) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for item in queue {
+        item.item_id.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 fn publish_queue_summary(
     swarm: &mut Network,
     topic: &gossipsub::IdentTopic,
@@ -3260,6 +3278,7 @@ fn publish_queue_summary(
         version: queue_version,
         updated_at_micros: queue_updated_at,
         item_count: queue.len(),
+        digest: Some(queue_digest(queue)),
         nonce: new_nonce(local_peer_id),
     };
     publish_room_wire(swarm, topic, targets, &summary)
@@ -3681,69 +3700,19 @@ async fn apply_wire_message(
             peer_id,
             version,
             updated_at_micros,
+            digest,
             ..
         } => {
             let local_peer_id = ctx.local_peer_id.to_string();
             if peer_id != local_peer_id
-                && is_queue_state_newer(
+                && (is_queue_state_newer(
                     version,
                     updated_at_micros,
                     ctx.music.queue_version,
                     ctx.music.queue_updated_at,
-                )
-                && should_request_queue(ctx.queue_request_times, &peer_id)
+                ) || digest.is_some_and(|d| d != queue_digest(&ctx.music.queue)))
             {
-                let request = WireMessage::QueueRequest {
-                    requester: local_peer_id,
-                    target: peer_id.clone(),
-                    known_version: ctx.music.queue_version,
-                    known_updated_at_micros: ctx.music.queue_updated_at,
-                    nonce: new_nonce(ctx.local_peer_id),
-                };
-
-                match publish_room_wire_with_outcome(swarm, ctx.topic, &request) {
-                    Ok(RoomPublishOutcome::Published) => {
-                        ctx.queue_request_times
-                            .insert(peer_id.clone(), Instant::now());
-                        send_status(
-                            ui,
-                            Event::detail("sync.queue_requested", "Requested the latest queue.")
-                                .reference("peer", &peer_id),
-                        )
-                        .await;
-                    }
-                    Ok(RoomPublishOutcome::NoSubscribers) => {
-                        send_status(
-                            ui,
-                            Event::detail(
-                                "sync.queue_no_route",
-                                "Queue synchronization is waiting for a room subscriber.",
-                            ),
-                        )
-                        .await;
-                    }
-                    Ok(RoomPublishOutcome::Congested) => {
-                        send_status(
-                            ui,
-                            Event::warn(
-                                "sync.queue_congested",
-                                "Queue synchronization is delayed because peer queues are full.",
-                            ),
-                        )
-                        .await;
-                    }
-                    Err(err) => {
-                        send_status(
-                            ui,
-                            Event::warn(
-                                "sync.queue_failed",
-                                "Could not exchange the current queue.",
-                            )
-                            .cause(&err),
-                        )
-                        .await;
-                    }
-                }
+                request_peer_queue(ui, ctx, swarm, &peer_id).await;
             }
             true
         }
@@ -3752,17 +3721,18 @@ async fn apply_wire_message(
             target,
             known_version,
             known_updated_at_micros,
+            known_digest,
             ..
         } => {
             let local_peer_id = ctx.local_peer_id.to_string();
             if target == local_peer_id
                 && requester != local_peer_id
-                && is_queue_state_newer(
+                && (is_queue_state_newer(
                     ctx.music.queue_version,
                     ctx.music.queue_updated_at,
                     known_version,
                     known_updated_at_micros,
-                )
+                ) || known_digest.is_some_and(|d| d != queue_digest(&ctx.music.queue)))
             {
                 let response = WireMessage::QueueResponse {
                     target: requester.clone(),
@@ -3816,7 +3786,7 @@ async fn apply_wire_message(
         }
         WireMessage::QueueResponse { target, state, .. } => {
             if target == ctx.local_peer_id.to_string() {
-                if apply_remote_queue_state(ui, ctx, state).await {
+                if apply_remote_queue_state(ui, ctx, swarm, &targets, state).await {
                     if let Err(err) =
                         resolve_active_vote_after_queue_apply(ctx, swarm, &targets, ui).await
                     {
@@ -3834,12 +3804,27 @@ async fn apply_wire_message(
             }
             true
         }
-        WireMessage::PlaybackState { state, .. } => {
-            let state = normalize_remote_playback_state(&state, current_timestamp_micros());
+        WireMessage::PlaybackState { state, ordered, .. } => {
+            let state = normalize_remote_playback_state(
+                &state,
+                ctx.music.playback_state(),
+                current_timestamp_micros(),
+            );
 
             if state.leader_peer_id != ctx.local_peer_id.to_string()
-                && should_apply_playback_state(ctx.music.playback_state(), &state)
+                && should_apply_playback_state(ctx.music.playback_state(), &state, ordered)
             {
+                // The next start can overtake both the last clock sample and
+                // the idle commit for the previous song on the other tree.
+                if ctx.music.playback_state().is_some_and(|s| {
+                    s.session_id == state.session_id
+                        && s.state_version == state.state_version
+                        && s.leader_peer_id == state.leader_peer_id
+                }) && (ctx.music.waiting_for_leader
+                    || preparing_another_session(ctx.buffer_coordinator, &state))
+                {
+                    return true;
+                }
                 if state.track.is_none() {
                     ctx.failed_audio_sessions.clear();
                 }
@@ -3867,6 +3852,15 @@ async fn apply_wire_message(
                     ui,
                 )
                 .await;
+                // A missed cancellation on the other tree must not pin the
+                // player to a different session after an authoritative commit.
+                if ctx.buffer_coordinator.active().is_some_and(|op| {
+                    op.state.session_id != state.session_id
+                        || op.state.leader_peer_id != state.leader_peer_id
+                }) {
+                    ctx.buffer_coordinator.clear();
+                    let _ = ui.send(UiEvent::PlaybackBuffer(None)).await;
+                }
                 cancel_local_pending_playback(
                     ctx.music,
                     swarm,
@@ -3876,6 +3870,10 @@ async fn apply_wire_message(
                     "superseded by remote playback",
                 );
                 if playback_state_uses_failed_audio_session(ctx.failed_audio_sessions, &state) {
+                    let first_commit = ctx
+                        .music
+                        .playback_state()
+                        .is_none_or(|s| s.session_id != state.session_id);
                     if ctx.music.set_playback_state(state.clone()).is_some() {
                         let _ = ui.send(UiEvent::Vote(None)).await;
                     }
@@ -3886,8 +3884,12 @@ async fn apply_wire_message(
                     {
                         let _ = ui.send(UiEvent::PlaybackBuffer(None)).await;
                     }
+                    if first_commit {
+                        send_unavailable_playback(ui, &state).await;
+                    }
                     return true;
                 }
+                ctx.local_media.has_room_peers = swarm.members().len() > 1;
                 match apply_remote_playback_state(
                     ctx.http_client,
                     ctx.local_media,
@@ -3956,7 +3958,11 @@ async fn apply_wire_message(
             expected_peers,
             ..
         } => {
-            let state = normalize_remote_playback_state(&state, current_timestamp_micros());
+            let state = normalize_remote_playback_state(
+                &state,
+                ctx.music.playback_state(),
+                current_timestamp_micros(),
+            );
             let is_expected = expected_peers.is_empty()
                 || expected_peers.contains(&ctx.local_peer_id.to_string());
             if playback_state_uses_failed_audio_session(ctx.failed_audio_sessions, &state) {
@@ -3965,7 +3971,7 @@ async fn apply_wire_message(
 
             if state.leader_peer_id != ctx.local_peer_id.to_string()
                 && is_expected
-                && should_apply_playback_state(ctx.music.playback_state(), &state)
+                && should_apply_playback_state(ctx.music.playback_state(), &state, false)
             {
                 abandon_local_buffer_operation(
                     ctx.buffer_coordinator,
@@ -4108,6 +4114,7 @@ async fn apply_wire_message(
         WireMessage::PlaybackBufferPrepare {
             queue_item_id,
             commit_version,
+            ordered,
             operation_id,
             session_id,
             track_id,
@@ -4131,9 +4138,9 @@ async fn apply_wire_message(
                 if ctx
                     .music
                     .playback_state()
-                    .is_some_and(|s| same_timeline(s) && s.state_version >= version)
+                    .is_some_and(|s| (ordered || same_timeline(s)) && s.state_version >= version)
                     || ctx.buffer_coordinator.active().is_some_and(|op| {
-                        same_timeline(&op.state) && op.state.state_version > version
+                        (ordered || same_timeline(&op.state)) && op.state.state_version > version
                     })
                 {
                     return true;
@@ -4161,15 +4168,25 @@ async fn apply_wire_message(
             }
 
             if matches!(kind, PlaybackBufferOperationKind::Start) {
-                let Some(item) = ctx.music.queue.front() else {
+                // A fast prepare may overtake the append on the other tree.
+                // Ask for the exact queue now so the next retry can participate.
+                let Some(item) = ctx.music.queue.front().filter(|item| {
+                    queue_item_id.as_ref().is_none_or(|id| id == &item.item_id)
+                        && item.track.track_id == track_id
+                }) else {
+                    request_peer_queue(ui, ctx, swarm, &leader_peer_id).await;
                     return true;
                 };
-                if queue_item_id.as_ref().is_some_and(|id| id != &item.item_id)
-                    || item.track.track_id != track_id
-                    || queue_start_leader(item, &swarm.listeners_in_room()) != Some(&leader_peer_id)
-                {
+                if queue_start_leader(item, &swarm.listeners_in_room()) != Some(&leader_peer_id) {
                     return true;
                 }
+            } else if ctx.music.playback_state().is_some_and(|s| {
+                s.session_id != session_id
+                    || !s.track.as_ref().is_some_and(|t| t.track_id == track_id)
+            }) {
+                // A delayed seek/resume for a previous playback cannot reserve
+                // a queued repeat of the same song.
+                return true;
             }
             if matches!(kind, PlaybackBufferOperationKind::Start)
                 && playback_state_resolves_buffer_prepare(
@@ -4292,7 +4309,7 @@ async fn apply_wire_message(
             .await;
             if let Some(player) = ctx.audio_player.as_mut() {
                 // A prepare can precede the next periodic membership refresh.
-                ctx.local_media.has_room_peers = swarm.listeners_in_room().len() > 1;
+                ctx.local_media.has_room_peers = swarm.members().len() > 1;
                 let prepare_result = ctx.local_media.prepare_stream(
                     player,
                     ctx.http_client,
@@ -4539,7 +4556,7 @@ async fn apply_wire_message(
             true
         }
         WireMessage::QueueState { state, .. } => {
-            if apply_remote_queue_state(ui, ctx, state).await {
+            if apply_remote_queue_state(ui, ctx, swarm, &targets, state).await {
                 if let Err(err) =
                     resolve_active_vote_after_queue_apply(ctx, swarm, &targets, ui).await
                 {
@@ -4862,15 +4879,111 @@ async fn send_history_snapshot(ui: &mpsc::Sender<UiEvent>, history: &[ChatRecord
     let _ = ui.send(UiEvent::History(history.to_vec())).await;
 }
 
+async fn request_peer_queue(
+    ui: &mpsc::Sender<UiEvent>,
+    ctx: &mut HistoryContext<'_>,
+    swarm: &mut Network,
+    peer_id: &str,
+) {
+    if !should_request_queue(ctx.queue_request_times, peer_id) {
+        return;
+    }
+    let request = WireMessage::QueueRequest {
+        requester: ctx.local_peer_id.to_string(),
+        target: peer_id.to_owned(),
+        known_version: ctx.music.queue_version,
+        known_updated_at_micros: ctx.music.queue_updated_at,
+        known_digest: Some(queue_digest(&ctx.music.queue)),
+        nonce: new_nonce(ctx.local_peer_id),
+    };
+
+    match publish_room_wire_with_outcome(swarm, ctx.topic, &request) {
+        Ok(RoomPublishOutcome::Published) => {
+            ctx.queue_request_times
+                .insert(peer_id.to_owned(), Instant::now());
+            send_status(
+                ui,
+                Event::detail("sync.queue_requested", "Requested the latest queue.")
+                    .reference("peer", peer_id),
+            )
+            .await;
+        }
+        Ok(RoomPublishOutcome::NoSubscribers) => {
+            send_status(
+                ui,
+                Event::detail(
+                    "sync.queue_no_route",
+                    "Queue synchronization is waiting for a room subscriber.",
+                ),
+            )
+            .await;
+        }
+        Ok(RoomPublishOutcome::Congested) => {
+            send_status(
+                ui,
+                Event::warn(
+                    "sync.queue_congested",
+                    "Queue synchronization is delayed because peer queues are full.",
+                ),
+            )
+            .await;
+        }
+        Err(err) => {
+            send_status(
+                ui,
+                Event::warn("sync.queue_failed", "Could not exchange the current queue.")
+                    .cause(&err),
+            )
+            .await;
+        }
+    }
+}
+
 async fn apply_remote_queue_state(
     ui: &mpsc::Sender<UiEvent>,
     ctx: &mut HistoryContext<'_>,
+    swarm: &mut Network,
+    targets: &PublishTargets<'_>,
     state: QueueState,
 ) -> bool {
     let Some(outcome) = ctx.music.apply_remote_queue_state(state) else {
         return false;
     };
 
+    if outcome.merged {
+        if let Err(err) =
+            publish_queue_snapshot(swarm, ctx.topic, targets, ctx.local_peer_id, ctx.music)
+        {
+            send_status(
+                ui,
+                Event::warn("sync.queue_failed", "Could not announce the merged queue.")
+                    .cause(&err),
+            )
+            .await;
+        }
+    }
+    // A concurrent edit can change which item won the front slot. Only a
+    // local coordinator can drop its own reservation here. A follower might
+    // simply be seeing the removal before its matching playback commit.
+    if ctx.buffer_coordinator.active().is_some_and(|op| {
+        op.kind == PlaybackBufferOperationKind::Start
+            && op.state.leader_peer_id == ctx.local_peer_id.to_string()
+            && op.queue_item_id.as_ref() != ctx.music.queue.front().map(|item| &item.item_id)
+    }) {
+        abandon_local_buffer_operation(
+            ctx.buffer_coordinator,
+            swarm,
+            ctx.topic,
+            targets,
+            ctx.local_peer_id,
+            "superseded by queue reconciliation",
+            ui,
+        )
+        .await;
+        if let Some(player) = ctx.audio_player.as_mut() {
+            player.stop();
+        }
+    }
     let _ = ui.send(UiEvent::Queue(outcome.state.clone())).await;
     if let Some(invalidated) = outcome.invalidated_vote {
         let _ = ui.send(UiEvent::Vote(None)).await;
@@ -4887,6 +5000,7 @@ async fn apply_remote_queue_state(
     send_status(
         ui,
         Event::detail("sync.queue_applied", "Applied a newer room queue.")
+            .field("merged", outcome.merged)
             .reference("peer", &outcome.state.updated_by)
             .field("items", outcome.state.items.len())
             .field("version", outcome.state.version),
@@ -5029,6 +5143,7 @@ async fn request_queue_for_vote_context(
         target: proposal.proposer.clone(),
         known_version,
         known_updated_at_micros,
+        known_digest: None,
         nonce: new_nonce(local_peer_id),
     };
 
@@ -6081,7 +6196,16 @@ fn active_buffer_operation_matches(
     })
 }
 
+fn preparing_another_session(buffer: &BufferCoordinator, state: &PlaybackState) -> bool {
+    buffer.active().is_some_and(|op| {
+        op.kind == PlaybackBufferOperationKind::Start && op.state.session_id != state.session_id
+    })
+}
+
 fn should_sync_player_to_playback_state(buffer: &BufferCoordinator, state: &PlaybackState) -> bool {
+    if preparing_another_session(buffer, state) {
+        return false;
+    }
     let Some(track) = state.track.as_ref() else {
         // The previous idle state is still authoritative while a start prepares.
         // It must not overwrite the new decoder's local view on every clock tick.
@@ -6907,6 +7031,20 @@ fn track_duration_for_session(music: &MusicState, session_id: &str, track_id: &s
         })
 }
 
+async fn send_unavailable_playback(ui: &mpsc::Sender<UiEvent>, state: &PlaybackState) {
+    let _ = ui.send(UiEvent::Playback(None)).await;
+    if let Some(track) = &state.track {
+        let _ = ui
+            .send(UiEvent::PlaybackUnavailable {
+                session_id: state.session_id.clone(),
+                track_id: track.track_id.clone(),
+                title: track.title.clone(),
+                source_url: crate::core::track_source_url(&track.track_id),
+            })
+            .await;
+    }
+}
+
 async fn mark_local_audio_session_failed(
     audio_player: &mut Option<player::AudioPlayer>,
     music: &mut MusicState,
@@ -6924,7 +7062,7 @@ async fn mark_local_audio_session_failed(
         .playback_state()
         .is_some_and(|current| current.session_id == state.session_id)
     {
-        let _ = ui.send(UiEvent::Playback(None)).await;
+        send_unavailable_playback(ui, state).await;
     }
 
     send_status(
@@ -7068,7 +7206,9 @@ async fn begin_buffer_operation(
         }
     };
     let expected_peers = playback_members(swarm, targets.rendezvous_nodes);
-    local_media.has_room_peers = expected_peers.len() > 1;
+    // An assisted lookup can finish while the media route to its helper
+    // is still being repaired. Don't disable fallback for the whole session.
+    local_media.has_room_peers = swarm.members().len() > 1;
     let state = PlaybackState {
         session_id,
         leader_peer_id: local_peer_id.to_string(),
@@ -7812,6 +7952,7 @@ fn publish_playback_state(
         topic,
         targets,
         &WireMessage::PlaybackState {
+            ordered: true,
             state: state.clone(),
             nonce: new_nonce(
                 state
@@ -7894,6 +8035,7 @@ fn publish_playback_buffer_prepare(
         &WireMessage::PlaybackBufferPrepare {
             queue_item_id: operation.queue_item_id.clone(),
             commit_version: Some(operation.state.state_version),
+            ordered: true,
             operation_id: operation.operation_id.clone(),
             session_id: operation.state.session_id.clone(),
             track_id,
@@ -8470,8 +8612,7 @@ fn new_message_id(peer_id: PeerId, sent_at: i64, sequence: u64, text: &str) -> S
     format!("{peer_id}-{sent_at}-{:x}", hasher.finish())
 }
 
-fn new_queue_item_id(peer_id: PeerId, track_id: &str) -> String {
-    let now = current_timestamp_micros();
+fn new_queue_item_id(peer_id: PeerId, track_id: &str, now: i64) -> String {
     let mut hasher = DefaultHasher::new();
     peer_id.hash(&mut hasher);
     now.hash(&mut hasher);
@@ -10139,6 +10280,11 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn queue_input_delegated_netease_requester_commits_and_seeks_using_peer_audio() {
+        check_peer_audio(PeerAudioCase::DelegatedNetease).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn slow_listener_uses_signed_opus_without_restarting_the_room() {
         check_peer_audio(PeerAudioCase::SlowListener).await;
     }
@@ -10222,6 +10368,7 @@ mod tests {
         BilibiliAfterDeparture,
         NeteaseDownload,
         NeteaseRequester,
+        DelegatedNetease,
     }
 
     async fn check_peer_audio(case: PeerAudioCase) {
@@ -10231,7 +10378,8 @@ mod tests {
         let striped = matches!(case, PeerAudioCase::Striped);
         let slow = matches!(case, PeerAudioCase::SlowListener);
         let after_departure = matches!(case, PeerAudioCase::BilibiliAfterDeparture);
-        let listener_leads = matches!(case, PeerAudioCase::NeteaseRequester);
+        let delegated = matches!(case, PeerAudioCase::DelegatedNetease);
+        let listener_leads = delegated || matches!(case, PeerAudioCase::NeteaseRequester);
         let netease = listener_leads || matches!(case, PeerAudioCase::NeteaseDownload);
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = server.local_addr().unwrap();
@@ -10267,7 +10415,12 @@ mod tests {
                         ));
                     }
                 }
-                if path.starts_with("GET /view?") {
+                if delegated && path.starts_with("GET /audio?id=42&") {
+                    let body = r#"{"code":200,"songs":[{"id":42,"name":"Delegated song","fee":0,"duration":120000}]}"#;
+                    socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+                } else if delegated && path.starts_with("GET /primary?id=42&") {
+                    socket.write_all(b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                } else if path.starts_with("GET /view?") {
                     count.fetch_add(1, Ordering::Relaxed);
                     let status = if after_departure {
                         "403 Forbidden"
@@ -10347,6 +10500,14 @@ mod tests {
             (donor, id, direct, listener)
         };
         wait_for_peer_count(&mut donor, 1).await;
+        if delegated {
+            donor
+                .commands
+                .send(NetworkCommand::Chat("metadata ready".into()))
+                .await
+                .unwrap();
+            wait_for_history_text(&mut listener, "metadata ready").await;
+        }
         if after_departure {
             let (departing, _, _) = listen_test_peer("leaving", "music", vec![direct]).await;
             wait_for_peer_count(&mut donor, 2).await;
@@ -10405,11 +10566,32 @@ mod tests {
             .await
             .unwrap();
         let requester = if listener_leads { &listener } else { &donor };
-        requester
-            .commands
-            .send(NetworkCommand::EnqueueTestTrack(song))
-            .await
-            .unwrap();
+        if delegated {
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            requester
+                .commands
+                .send(NetworkCommand::EnqueueOnline {
+                    room: "music".into(),
+                    input: "42".into(),
+                    reply,
+                })
+                .await
+                .unwrap();
+            assert!(matches!(
+                time::timeout(Duration::from_secs(15), rx)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap(),
+                crate::core::QueueReply::Queued
+            ));
+        } else {
+            requester
+                .commands
+                .send(NetworkCommand::EnqueueTestTrack(song))
+                .await
+                .unwrap();
+        }
         let policy = test_media_client(&listener).await.policy;
         let mut concurrency = 0;
         let mut combined = false;
@@ -10608,10 +10790,12 @@ mod tests {
         assert_eq!(stats.values().map(|n| n[1]).sum::<u64>(), bytes);
         assert!(stats.values().all(|n| n[2] == 0));
         let helper_client = test_media_client(&helper).await;
+        let demand = std::sync::Arc::new(());
         let (tx, rx) = tokio::sync::oneshot::channel();
         helper_client
             .tx
             .send(crate::local_audio::Need {
+                demand: std::sync::Arc::downgrade(&demand),
                 descriptor: d,
                 index: 0,
                 speculative: false,
@@ -10753,10 +10937,12 @@ mod tests {
                 .unwrap()
                 .valid(&d, 31)
         );
+        let demand = std::sync::Arc::new(());
         let (tx, rx) = tokio::sync::oneshot::channel();
         other
             .tx
             .send(crate::local_audio::Need {
+                demand: std::sync::Arc::downgrade(&demand),
                 descriptor: d,
                 index: 77,
                 speculative: false,
@@ -11486,6 +11672,31 @@ mod tests {
     }
 
     #[test]
+    fn delayed_previous_song_tick_cannot_displace_the_next_reservation() {
+        let leader = peer_id();
+        let previous = playback_state(leader, true, 119_000, 1_000_000, 120_000);
+        let mut next = playback_state(leader, false, 0, 2_000_000, 120_000);
+        next.session_id = "new-session".into();
+        next.state_version = previous.state_version + 2;
+        let mut buffer = BufferCoordinator::new();
+        buffer.receive_remote_operation(
+            "next".into(),
+            Some("queued".into()),
+            next.clone(),
+            PlaybackBufferOperationKind::Start,
+            HashSet::new(),
+            Duration::from_secs(90),
+            Instant::now(),
+        );
+        assert!(preparing_another_session(&buffer, &previous));
+        assert!(!should_sync_player_to_playback_state(&buffer, &previous));
+        assert!(!preparing_another_session(&buffer, &next));
+        next.playing = true;
+        assert!(buffer.clear_matching_playback_state(&next).is_some());
+        assert!(should_sync_player_to_playback_state(&buffer, &next));
+    }
+
+    #[test]
     fn player_sync_waits_while_same_track_buffer_operation_is_active() {
         let leader = peer_id();
         let mut buffer = BufferCoordinator::new();
@@ -11614,6 +11825,9 @@ mod tests {
         );
         assert!(!music.can_start_next());
         assert!(matches!(ui_rx.recv().await, Some(UiEvent::Playback(None))));
+        assert!(
+            matches!(ui_rx.recv().await, Some(UiEvent::PlaybackUnavailable {session_id, ..}) if session_id == state.session_id)
+        );
         assert!(
             matches!(ui_rx.recv().await, Some(UiEvent::Log(e)) if e.code=="playback.listener_failed" && e.details["cause"]=="Audio decoding failed")
         );
@@ -11781,6 +11995,7 @@ mod tests {
                 &WireMessage::PlaybackBufferPrepare {
                     queue_item_id: None,
                     commit_version: None,
+                    ordered: false,
                     operation_id: "op".to_string(),
                     session_id: "session".to_string(),
                     track_id: "track".to_string(),
@@ -11856,6 +12071,7 @@ mod tests {
             updated_at_micros: 1_700_000_000_000_000,
             updated_by: other.to_string(),
             items: Vec::new(),
+            observed_adds: None,
         };
 
         assert_eq!(
@@ -11888,6 +12104,7 @@ mod tests {
         assert_eq!(
             validate_wire_source(
                 &WireMessage::PlaybackState {
+                    ordered: true,
                     state: playback,
                     nonce: 1,
                 },
@@ -11910,6 +12127,7 @@ mod tests {
                 &WireMessage::PlaybackBufferPrepare {
                     queue_item_id: None,
                     commit_version: Some(2),
+                    ordered: true,
                     operation_id: "op".to_string(),
                     session_id: "session".to_string(),
                     track_id: "track".to_string(),

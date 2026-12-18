@@ -14,6 +14,7 @@ pub(crate) struct Policy {
     pub extra_ms: u64,
     pub pause_speculation: bool,
     pub opus: Option<Descriptor>,
+    pub later_window: Option<[u64; 2]>,
 }
 
 #[derive(Default)]
@@ -223,6 +224,7 @@ impl Controller {
                 || self.falling
                 || (self.outstanding > 0 && self.rate < self.demand * 5 / 4),
             opus: None,
+            later_window: None,
         }
     }
 }

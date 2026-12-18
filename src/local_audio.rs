@@ -673,6 +673,7 @@ pub(crate) struct Need {
     pub speculative: bool,
     pub started: tokio::time::Instant,
     pub retry: bool,
+    pub demand: std::sync::Weak<()>,
     pub reply: oneshot::Sender<Option<Piece>>,
 }
 #[derive(Clone)]
@@ -689,6 +690,9 @@ impl std::fmt::Debug for Client {
 impl Client {
     pub(crate) async fn fetch(&self, d: &Descriptor, i: u64, speculative: bool) -> Result<Piece> {
         let started = tokio::time::Instant::now();
+        // The same demand lives through retry delays and ends with this
+        // future, including cancellation by a seek or representation switch.
+        let demand = Arc::new(());
         let mut retry = false;
         tokio::time::timeout(std::time::Duration::from_secs(90), async {
             loop {
@@ -700,6 +704,7 @@ impl Client {
                         speculative,
                         started,
                         retry,
+                        demand: Arc::downgrade(&demand),
                         reply,
                     })
                     .await

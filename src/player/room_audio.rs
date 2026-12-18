@@ -34,6 +34,16 @@ impl SharedBytes {
         matches!(self.inner.0.lock().unwrap().input, Input::Peers(_))
     }
 
+    pub(super) fn peer_window(&self) -> Option<[u64; 2]> {
+        let Input::Peers(source) = self.inner.0.lock().unwrap().input.clone() else {
+            return None;
+        };
+        let policy = source.1.policy.lock().unwrap();
+        (policy.root == source.0.info.root)
+            .then_some(policy.later_window)
+            .flatten()
+    }
+
     pub(super) fn peer_input(&self, token: &DecodeToken) -> Result<Option<PeerInput>> {
         let (lock, cv) = &*self.inner;
         let mut state = lock.lock().unwrap();
@@ -579,12 +589,28 @@ mod tests {
     }
 
     #[test]
+    fn rebase_only_when_the_donor_has_passed_the_opening_and_covers_the_room_clock() {
+        let mut c = Catchup::default();
+        let now = Instant::now();
+        let window = Some([10_000, 30_000]);
+        assert!(!c.stranded(9000, 8000, now, window));
+        assert!(!c.stranded(9500, 8000, now + Duration::from_secs(2), window));
+        assert!(c.stranded(11_000, 8000, now + Duration::from_secs(3), window));
+        assert_eq!(c.deadline, Some(now + Duration::from_secs(90)));
+    }
+
+    #[test]
     fn stranded_catchup_rebases_only_twice_with_one_deadline() {
         let mut c = Catchup::default();
         let start = Instant::now();
         for second in [0, 5, 6, 11, 12, 17, 91] {
             assert_eq!(
-                c.stranded(7000 + second * 1000, 0, start + Duration::from_secs(second)),
+                c.stranded(
+                    7000 + second * 1000,
+                    0,
+                    start + Duration::from_secs(second),
+                    None
+                ),
                 matches!(second, 5 | 11)
             );
         }
@@ -826,12 +852,14 @@ mod tests {
         });
         let request = needs.recv().await.unwrap();
         assert_eq!(request.index, 61_123);
+        assert!(request.demand.upgrade().is_some());
         cancel.cancel();
         tokio::time::timeout(Duration::from_secs(2), worker)
             .await
             .unwrap()
             .unwrap();
         assert!(request.reply.is_closed());
+        assert!(request.demand.upgrade().is_none());
         assert!(logs.try_recv().is_err());
     }
 }
