@@ -111,8 +111,10 @@ existing chat history should leave the badge clear.
    Check that both autofill and paste show only the BV ID with `?p=2` and
    the second part is added without a picker. Repeat with `?p=1`.
 2. Submit the bare BV ID. Cancel the picker and verify the queue is unchanged.
-   Reopen it, find a part by name or number and select it. Check its title and
-   duration. A single-part video should skip the picker.
+   Reopen it, find a part by name or number and select it. Check its duration
+   and confirm the queue and player show `Video title - Part title`.
+   Try a single-part video with and without `?p=1`. Both should skip the
+   picker and show only the video title.
    Try a long video title and over 100 parts in a short window. The whole
    title should wrap above the search field as the part list scrolls.
 3. In the same field try a numeric NetEase song ID, a NetEase song URL and a

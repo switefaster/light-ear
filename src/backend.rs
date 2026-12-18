@@ -8994,6 +8994,7 @@ mod tests {
             assert!(netease::valid_shared_track(&items[0].track));
             assert_eq!(items[0].track.track_id, "netease:42");
             assert_eq!(items[1].track.track_id, "bilibili:BV196Ex61ES1:2:11");
+            assert_eq!(items[1].track.title, "Concert - Finale");
             assert_eq!(items[1].track.duration_ms, 91_000);
             assert!(items[1].track.audio_url.is_empty());
             assert!(crate::buffered_audio::format_for(&items[1].track).is_some());

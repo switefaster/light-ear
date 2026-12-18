@@ -51,6 +51,14 @@ pub(crate) struct BilibiliVideoInfo {
 }
 
 impl BilibiliVideoInfo {
+    fn track_title(&self, page: &BilibiliVideoPage) -> String {
+        if self.pages.len() > 1 {
+            format!("{} - {}", self.title, page.part)
+        } else {
+            self.title.clone()
+        }
+    }
+
     pub(crate) fn queue_metadata(
         &self,
         bvid: String,
@@ -68,7 +76,7 @@ impl BilibiliVideoInfo {
             bvid,
             part,
             cid: page.cid,
-            title: format!("{} - {}", self.title, page.part),
+            title: self.track_title(page),
             duration_ms: page.duration.checked_mul(1000)?,
         })
     }
@@ -485,7 +493,7 @@ pub(crate) async fn resolve_video_part(
 
     Ok(PlaybackTrack {
         track_id: format!("bilibili:{bvid}:{}:{}", part_index + 1, page.cid),
-        title: format!("{} - {}", video.title, page.part),
+        title: video.track_title(page),
         source_kind: "bilibili".to_string(),
         bvid: bvid.to_string(),
         part: part_index + 1,
@@ -972,6 +980,22 @@ fn signed_query<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queue_input_single_part_uses_video_title_even_for_explicit_p1() {
+        let video: BilibiliVideoInfo = serde_json::from_value(serde_json::json!({
+            "title": "Concert - Live",
+            "pages": [{"cid": 10, "part": "Original upload", "duration": 35}]
+        }))
+        .unwrap();
+        for part in [None, Some(1)] {
+            assert!(matches!(
+                video.queue_metadata("BV196Ex61ES1".into(), part),
+                Some(crate::core::QueueMetadata::Bilibili { title, part: 1, .. })
+                    if title == "Concert - Live"
+            ));
+        }
+    }
 
     #[test]
     fn extract_bvid_finds_video_ids_in_links_and_share_text() {
