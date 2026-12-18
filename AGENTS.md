@@ -130,7 +130,9 @@ Keep their real libp2p transports and run the full suite with both decoder confi
 - The source link follows the displayed track during preparation and playback.
   Keep `open_track_source` restricted to canonical IDs. Use `core::track_source_url`
   for the public Bilibili part or NetEase song page and disable the link for
-  local audio. Never launch a peer-supplied URL or path.
+  local audio. Never launch a peer-supplied URL or path. Use Tauri Opener's
+  Rust functions for track URLs and the app's log folder on every desktop
+  platform. Keep these actions behind the two dedicated commands.
 - Volume is a local playback setting. It should not enter room votes or shared
   playback wire state, and changing it should not rebuild the audio sink.
 - Bilibili/audio streaming prepare runs off the main swarm event loop. Range

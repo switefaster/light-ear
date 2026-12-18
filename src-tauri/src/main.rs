@@ -500,29 +500,15 @@ async fn launch_logs(app: AppHandle) -> Result<Vec<Record>, String> {
     .map_err(|e| e.to_string())?
 }
 
-fn open_in_default_app(target: impl AsRef<std::ffi::OsStr>) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    let opener = "explorer.exe";
-    #[cfg(target_os = "macos")]
-    let opener = "open";
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let opener = "xdg-open";
-    std::process::Command::new(opener)
-        .arg(target)
-        .spawn()
-        .map(|mut child| {
-            thread::spawn(move || child.wait());
-        })
-        .map_err(|e| e.to_string())
-}
-
 #[tauri::command]
 async fn open_track_source(track_id: String) -> Result<(), String> {
     let url = light_ear::core::track_source_url(&track_id)
         .ok_or("This track has no public source page.")?;
-    tauri::async_runtime::spawn_blocking(move || open_in_default_app(url))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        tauri_plugin_opener::open_url(url, None::<&str>).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -530,7 +516,7 @@ async fn open_log_folder(app: AppHandle) -> Result<(), String> {
     let dir = app.state::<DesktopLog>().directory.clone();
     tauri::async_runtime::spawn_blocking(move || {
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        open_in_default_app(dir)
+        tauri_plugin_opener::open_path(dir, None::<&str>).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -576,6 +562,10 @@ fn report_interface_issue(app: AppHandle, issue: InterfaceIssue, command: Option
             Some("set_media_upload_limit") => Event::warn(
                 "media.limit_failed",
                 "The upload limit could not be applied.",
+            ),
+            Some("open_track_source") => Event::warn(
+                "playback.source_open_failed",
+                "Could not open the track page. Check your default browser settings.",
             ),
             _ => Event::warn(
                 "system.command_failed",
@@ -855,6 +845,14 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{allow_offline_start, connection_display_name, normalize_log_export_path};
+
+    #[test]
+    fn track_source_rejects_local_files_and_arbitrary_urls_before_launch() {
+        for id in ["local-123", "file:///song.mp3", "https://example.org/"] {
+            let result = tauri::async_runtime::block_on(super::open_track_source(id.into()));
+            assert_eq!(result.unwrap_err(), "This track has no public source page.");
+        }
+    }
 
     #[test]
     fn connection_requires_a_nonblank_display_name() {
