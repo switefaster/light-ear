@@ -8817,25 +8817,31 @@ mod tests {
     }
 
     impl TestBackend {
-        async fn recv_matching<T>(
+        #[track_caller]
+        fn recv_matching<T>(
             &mut self,
             timeout: Duration,
             mut matcher: impl FnMut(UiEvent) -> Option<T>,
-        ) -> T {
-            time::timeout(timeout, async {
-                loop {
-                    let event = self
-                        .events
-                        .recv()
-                        .await
-                        .expect("backend event channel open");
-                    if let Some(value) = matcher(event) {
-                        return value;
+        ) -> impl std::future::Future<Output = T> {
+            let caller = std::panic::Location::caller();
+            async move {
+                time::timeout(timeout, async {
+                    loop {
+                        let event = self
+                            .events
+                            .recv()
+                            .await
+                            .expect("backend event channel open");
+                        if let Some(value) = matcher(event) {
+                            return value;
+                        }
                     }
-                }
-            })
-            .await
-            .expect("timed out waiting for backend event")
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("timed out after {timeout:?} waiting for backend event at {caller}")
+                })
+            }
         }
 
         fn abort(self) {
@@ -9126,15 +9132,22 @@ mod tests {
             .await
     }
 
-    async fn wait_for_history_text(backend: &mut TestBackend, text: &str) {
-        backend
-            .recv_matching(Duration::from_secs(8), |event| match event {
-                UiEvent::History(records) if records.iter().any(|record| record.text == text) => {
-                    Some(())
-                }
-                _ => None,
-            })
-            .await
+    #[track_caller]
+    fn wait_for_history_text(
+        backend: &mut TestBackend,
+        text: &str,
+    ) -> impl std::future::Future<Output = ()> {
+        backend.recv_matching(Duration::from_secs(8), move |event| match event {
+            UiEvent::History(records) if records.iter().any(|record| record.text == text) => {
+                Some(())
+            }
+            _ => None,
+        })
+    }
+
+    fn confirmed_room_hop(event: &UiEvent, member: &str, neighbor: &str) -> bool {
+        matches!(event, UiEvent::NetworkMetrics { confirmation_neighbors, .. }
+            if confirmation_neighbors.iter().any(|lane| lane.get(member).is_some_and(|via| via == neighbor)))
     }
 
     #[test]
@@ -9598,7 +9611,21 @@ mod tests {
             assert_eq!(first, relay_ref(&b));
             server_b.abort();
         }
-        let second = east.recv_matching(Duration::from_secs(35), selected).await;
+        // A circuit can open before the forwarding trees and room
+        // subscriptions recover. Require a round trip on the new route.
+        let west_id = west_id.to_string();
+        let mut replacement = None;
+        let second = east
+            .recv_matching(Duration::from_secs(35), |event| {
+                if confirmed_room_hop(&event, &west_id, &west_id) {
+                    return replacement.take();
+                }
+                if let Some(relay) = selected(event) {
+                    replacement = Some(relay);
+                }
+                None
+            })
+            .await;
         assert_ne!(first, second);
         east.commands
             .send(NetworkCommand::Chat("second route".into()))
@@ -9753,6 +9780,8 @@ mod tests {
             .with(libp2p::multiaddr::Protocol::P2pCircuit)
             .with(libp2p::multiaddr::Protocol::P2p(id));
         let mut east = test_network(config("east", vec![], vec![target]));
+        let east_id = wait_for_local_peer(&mut east).await.to_string();
+        let west_id = id.to_string();
         wait_for_peer_count(&mut west, 1).await;
         west.commands
             .send(NetworkCommand::Chat("over circuit".into()))
@@ -9764,11 +9793,22 @@ mod tests {
                 .then_some(())
         })
         .await;
-        let (helper, _, helper_addr) = listen_test_peer("helper", "another room", vec![]).await;
+        let (helper, helper_id, helper_addr) =
+            listen_test_peer("helper", "another room", vec![]).await;
+        let helper_id = helper_id.to_string();
         west.commands
             .send(NetworkCommand::DialTestPeer(helper_addr.clone()))
             .await
             .unwrap();
+        // Force the harder ordering: the relay and one direct edge form a
+        // complete tree before the second direct edge replaces the relay.
+        east.recv_matching(Duration::from_secs(15), |event| {
+            matches!(event, UiEvent::Topology(g) if g.links.len() == 2 && g.links.iter().any(|l| {
+                l.direct && l.lanes != 0 && (l.source == helper_id || l.target == helper_id)
+            }))
+            .then_some(())
+        })
+        .await;
         east.commands
             .send(NetworkCommand::DialTestPeer(helper_addr))
             .await
@@ -9777,19 +9817,46 @@ mod tests {
         let mut helper_events = helper.events;
         tokio::spawn(async move { while helper_events.recv().await.is_some() {} });
         let peer_ref = crate::diagnostics::short_ref(id);
-        east.recv_matching(Duration::from_secs(110), |e| {
-            matches!(e,UiEvent::Log(s) if s.code=="network.last_link_closed" && s.details["peer"]==peer_ref).then_some(())
+        // Allow for delivery probes and the ten-second grace period, but
+        // require promotion before the 60-second hold for cost-only changes.
+        east.recv_matching(Duration::from_secs(45), |e| {
+            matches!(e, UiEvent::Log(s) if s.code == "network.last_link_closed" && s.details["peer"] == peer_ref)
+                .then_some(())
         })
         .await;
         west.commands
             .send(NetworkCommand::Chat("over repaired peer path".into()))
             .await
             .unwrap();
-        wait_for_history_text(&mut east, "over repaired peer path").await;
+        // Keep the helper alive across an introduction interval. A premature
+        // redial could otherwise be consumed by the wait for chat history.
+        let mut delivered = false;
+        let mut samples = 0;
+        east.recv_matching(Duration::from_secs(15), |event| {
+            match event {
+                UiEvent::Log(e)
+                    if e.code == "network.circuit_connected" && e.details["peer"] == peer_ref =>
+                {
+                    panic!("reopened the circuit while the verified bridge was healthy")
+                }
+                UiEvent::History(records) => {
+                    delivered |= records.iter().any(|r| r.text == "over repaired peer path");
+                }
+                event if confirmed_room_hop(&event, &west_id, &helper_id) => samples += 1,
+                _ => {}
+            }
+            (delivered && samples >= 2).then_some(())
+        })
+        .await;
         helper.task.abort();
-        // This seed is the only available transport once the helper exits.
+        let _ = helper.task.await;
+        // Wait for reciprocal forwarding over the seed, beyond socket setup.
         east.recv_matching(Duration::from_secs(45), |e| {
-            matches!(e, UiEvent::Log(s) if s.code=="network.circuit_connected" && s.details["peer"]==peer_ref).then_some(())
+            matches!(e, UiEvent::Topology(g) if g.links.iter().any(|l| {
+                !l.direct && l.lanes != 0 && ((l.source == east_id && l.target == west_id)
+                    || (l.source == west_id && l.target == east_id))
+            }))
+            .then_some(())
         })
         .await;
         west.commands

@@ -1144,7 +1144,11 @@ impl Network {
                     }
                     let attempts = self.dialed.get(id).map_or(0, |(_, n)| *n);
                     let mut addresses = self.addresses(id);
+                    // A healthy bridge is still a cut. Look for a direct shortcut
+                    // without reopening its retired circuit. Failed delivery and
+                    // partitions have their own circuit repair schedule.
                     if self.lost.contains_key(id)
+                        || self.plan.healthy_peer_paths.contains(id)
                         || (self.shortcut.as_ref() == Some(id)
                             && !self.plan.candidates.contains(id))
                     {
@@ -1313,6 +1317,10 @@ impl Network {
         });
         let replacement = valid_edges
             && self.plan.rooms == next.rooms
+            // The two ends can learn about a bridge one edge at a time.
+            // Adopt new healthy peer paths together, even on equal-sized
+            // trees. check_handoffs still requires proof and the grace period.
+            && next.healthy_peer_paths.is_subset(&self.plan.healthy_peer_paths)
             && (0..2).all(|i| {
                 self.plan.trees[i].len() == next.trees[i].len()
                     && self.plan.neighbors[i]
