@@ -12,6 +12,7 @@ mod music_state;
 mod netease;
 mod playback_health;
 pub mod player;
+pub mod voice;
 
 mod delivery;
 mod directory;

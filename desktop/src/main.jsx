@@ -39,6 +39,7 @@ import { clipboardSong, filterParts, partInput, readQueueClipboard } from "./que
 import TopologyDialog from "./TopologyDialog.jsx";
 import StatusLog from "./StatusLog.jsx";
 import SettingsDialog from "./SettingsDialog.jsx";
+import { VoiceProvider, RoomVoice } from "./Voice.jsx";
 
 const tauri = window.__TAURI__;
 const isPreview = !tauri?.core?.invoke;
@@ -377,7 +378,7 @@ function App() {
   }
 
   return (
-    <>
+    <VoiceProvider invoke={invoke} room={room.active} showAudio={settingsSection === "audio"}>
       {!isConnected ? (
         <SetupPage
           config={config}
@@ -417,7 +418,7 @@ function App() {
           <Toast key={toast.id} toast={toast} setRoom={setRoom} />
         ))}
       </div>
-    </>
+    </VoiceProvider>
   );
 }
 
@@ -831,6 +832,7 @@ function RoomNavBar({
       </div>
 
       <div className="nav-actions">
+        <RoomVoice displayName={displayName} openSettings={onOpenSettings} />
         <IconButton label="Settings" onClick={onOpenSettings}><Settings size={18} /></IconButton>
         <button
           className="btn ghost queue-nav-button"
@@ -1849,6 +1851,7 @@ function previewLog(code, message, diagnostic = false) {
   emitPreview("desktop-log", record);
 }
 
+let previewVoice = { room: null, mode: "off", level: 0, speakers: [] };
 async function previewInvoke(command, args = {}) {
   await new Promise((resolve) => window.setTimeout(resolve, 140));
 
@@ -1866,10 +1869,14 @@ async function previewInvoke(command, args = {}) {
       emitPreview("backend-event", { type: "room_directory", payload: {active: null, rooms: {"light-ear.chat.v1": 3}} });
       return;
     case "leave_room":
+      previewVoice = { ...previewVoice, room: null, speakers: [] };
       emitPreview("backend-event", { type: "topology", payload: previewTopology(null) });
       emitPreview("backend-event", {type:"room_directory",payload:{active:null,rooms:{"light-ear.chat.v1":3}}});
       return;
     case "join_room":
+      previewVoice = { ...previewVoice, room: args.topic, speakers: previewPeerNames().map(({ peer_id }) => ({
+        peer: peer_id, volume: 100, muted: false, talking: false, ready: true,
+      })) };
       emitPreview("backend-event", { type: "topology", payload: previewTopology(args.topic) });
       emitPreview("backend-event", {type:"room_directory",payload:{active:args.topic,rooms:{[args.topic]:4}}});
       emitPreview("backend-event", { type: "peer_count", payload: 3 });
@@ -1980,6 +1987,18 @@ async function previewInvoke(command, args = {}) {
     case "list_output_devices":
       return [{ id: "preview-speakers", name: "Speakers", is_default: true },
         { id: "preview-headphones", name: "Headphones", is_default: false }];
+    case "list_input_devices":
+      return [{ id: "preview-mic", name: "Microphone", is_default: true }];
+    case "voice_control":
+      if (["test", "activate"].includes(args.action?.type)) throw new Error("Open the desktop app to use your microphone.");
+      if (args.action?.type === "speaker") {
+        const { peer, muted, volume } = args.action;
+        previewVoice = { ...previewVoice, speakers: previewVoice.speakers.map(p =>
+          p.peer === peer ? { ...p, muted, volume } : p) };
+      }
+      return previewVoice;
+    case "voice_status":
+      return previewVoice;
     case "test_output_device":
       throw new Error("Open the desktop app to test a playback device.");
     case "export_status_logs":

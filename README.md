@@ -101,7 +101,7 @@ Disable mDNS               Disable LAN discovery
 
 ## Desktop frontend
 
-Building the Rust client requires CMake and a native C/C++ toolchain. The project builds a static copy of libopus through `opus2`. Bundles include the [Opus license notices](docs/licenses/OPUS-NOTICE.txt).
+Building the Rust client requires CMake and a native C/C++ toolchain. The project builds a static copy of libopus through `opus2`. Bundles include the [Opus notices](docs/licenses/OPUS-NOTICE.txt) and [voice dependency notices](docs/licenses/VOICE-NOTICE.txt).
 
 The Tauri desktop UI is a React/Vite app under `desktop/`. Run the frontend preview from the repository root when iterating on UI only:
 
@@ -130,6 +130,17 @@ In **Queue**, paste a link or ID into the shared field and choose **Add**. New t
 
 - **Bilibili** accepts video links, BV IDs and short links from `bili2233.cn` or `b23.tv`. An explicit part such as `?p=2` selects that part directly. Otherwise, a multipart video opens a searchable list of parts.
 - **NetEase Music** accepts song links and numeric IDs such as `420664`. The queue shows the title and artists. Each listener first tries to stream the public MP3 from NetEase. Availability depends on the listener’s region and the song’s licensing.
+
+## Room voice
+
+You can hear other people as soon as you join a room, even with an empty queue. **Your microphone starts off every time.** Everyone in the public room can hear you when it is live.
+
+- In **Settings → Audio & voice**, choose the playback device and microphone. **Test mic** shows your level, records three seconds in memory, plays the clip privately, then discards it. You can test before connecting. **Mute & test** stops a live mic and leaves it off.
+- Click **Mic off** in the room toolbar to talk. Click **Mic live** to mute. For push-to-talk, change **Room microphone** in Settings and hold the mic button or **V**. The shortcut works while light-ear has focus and you are outside text fields and dialogs. Press again after switching away.
+- Open the **Voice mixer** next to the mic for overall voice volume, individual levels and mutes. **Lower music when anyone speaks** reduces only your music, including while you speak. The initial reduction is 25%.
+- **Echo cancellation** can help when using speakers. **Reverb on my voice** changes your outgoing sound for everyone. Both effects and music ducking start off.
+
+Use the native desktop app for audio. Direct links and relay circuits work with voice-capable clients. A peer acting as a bridge also needs voice support. If the mixer keeps waiting for a compatible route, check client versions and the room topology. A disconnected mic stays off until you activate it again.
 
 ## Names
 

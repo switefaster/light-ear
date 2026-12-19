@@ -601,6 +601,7 @@ pub type QueueResponder = tokio::sync::oneshot::Sender<Result<QueueReply, String
 
 #[derive(Debug)]
 pub enum NetworkCommand {
+    AttachVoice(crate::voice::Voice),
     #[cfg(test)]
     TestPlayback(tokio::sync::oneshot::Sender<Option<PlaybackState>>),
     #[cfg(test)]

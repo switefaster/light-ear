@@ -423,6 +423,7 @@ pub(in crate::backend) struct Media {
     pub(super) upload_utilization: u8,
     pub(super) delivery: crate::delivery::Controller,
     throttled: Option<Instant>,
+    recent_voice: Option<Instant>,
     last_tx: u64,
     logged_audio: [u64; 2],
     missing: std::collections::BTreeMap<u64, std::sync::Weak<()>>,
@@ -472,6 +473,7 @@ impl Default for Media {
             upload_utilization: 0,
             delivery: Default::default(),
             throttled: None,
+            recent_voice: None,
             last_tx: 0,
             logged_audio: [0; 2],
             missing: Default::default(),
@@ -486,6 +488,34 @@ impl Default for Media {
 }
 
 impl Media {
+    fn refill(&mut self, now: Instant) {
+        self.credit = (self.credit + (now - self.tick).as_secs_f64() * self.limit as f64)
+            .min(PIECE.max(self.limit / 4) as f64);
+        self.tick = now;
+    }
+
+    pub(super) fn voice_rate(&self, recovering: bool) -> usize {
+        // A waiting foreground piece must eventually accumulate its full cost
+        // even when a device's entire uplink is smaller than one voice stream.
+        if self.uploads.iter().all(|u| u.speculative) {
+            self.limit
+        } else if recovering || self.delivery.assist {
+            self.limit / 4
+        } else {
+            self.limit * 3 / 4
+        }
+    }
+
+    pub(super) fn voice_budget(&mut self, bytes: usize, now: Instant) -> bool {
+        self.refill(now);
+        self.credit >= bytes as f64
+    }
+
+    pub(super) fn charge_voice(&mut self, bytes: usize) {
+        self.credit -= bytes as f64;
+        self.recent_voice = Some(self.tick);
+    }
+
     pub(in crate::backend) fn register_source(
         &mut self,
         d: Descriptor,
@@ -633,7 +663,7 @@ impl Network {
     pub(in crate::backend) fn signer(&self) -> identity::Keypair {
         self.key.clone()
     }
-    fn media_admits(&self, room: &str, lane: usize, p: &PeerId) -> bool {
+    pub(super) fn media_admits(&self, room: &str, lane: usize, p: &PeerId) -> bool {
         #[cfg(test)]
         if self.media.no_tree {
             return false;
@@ -1626,10 +1656,7 @@ impl Network {
                 }
             }
         }
-        self.media.credit = (self.media.credit
-            + (now - self.media.tick).as_secs_f64() * self.media.limit as f64)
-            .min(PIECE.max(self.media.limit / 4) as f64);
-        self.media.tick = now;
+        self.media.refill(now);
         self.media
             .uploads
             .make_contiguous()
@@ -1651,7 +1678,18 @@ impl Network {
             {
                 continue;
             }
-            if self.media.credit < bytes as f64 {
+            // Leave a small burst for live speech before sending lookahead.
+            let reserve = if u.speculative
+                && self
+                    .media
+                    .recent_voice
+                    .is_some_and(|t| now - t < Duration::from_millis(250))
+            {
+                (self.media.limit / 10).min(8192)
+            } else {
+                0
+            };
+            if self.media.credit < (bytes + reserve) as f64 {
                 self.media.throttled = Some(now);
                 self.media.uploads.push_front(u);
                 break;

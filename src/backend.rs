@@ -107,6 +107,7 @@ pub struct BackendConfig {
 
 #[derive(NetworkBehaviour)]
 struct Behaviour {
+    voice: overlay::voice_stream::Streams,
     capacity: crate::relay_capacity::Exchange,
     media: overlay::transfer::Exchange,
     directory: overlay::Exchange,
@@ -521,6 +522,7 @@ async fn run_network_with_output(
     };
 
     let behaviour = Behaviour {
+        voice: Default::default(),
         capacity: crate::relay_capacity::exchange(
             libp2p::request_response::ProtocolSupport::Outbound,
         ),
@@ -570,6 +572,8 @@ async fn run_network_with_output(
     local_media.room_identity = swarm.room.clone().map(|room| (room, swarm.signer()));
     let mut imports: HashMap<String, ImportGuard> = HashMap::new();
     let mut transfer_tick = tokio::time::interval(Duration::from_millis(8));
+    let mut voice_tick = time::interval(Duration::from_millis(10));
+    voice_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     transfer_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     for endpoint in &relay_addrs {
         if let Some(id) = swarm.remember_relay(endpoint.clone(), true) {
@@ -671,6 +675,7 @@ async fn run_network_with_output(
     loop {
         let media_wake = swarm.media.client.wake.clone();
         tokio::select! {
+            _ = voice_tick.tick(), if swarm.voice_enabled() => swarm.voice_tick(audio_player.as_ref()),
             _ = transfer_tick.tick(), if swarm.media.busy() => swarm.media_tick(&ui).await,
             _ = media_wake.notified() => {
                 reconcile_media_references(&mut swarm, &music, &buffer_coordinator);
@@ -910,6 +915,7 @@ async fn run_network_with_output(
                 Some(NetworkCommand::LearnTestCandidate(addr)) => swarm.remember_seed(addr),
                 #[cfg(test)]
                 Some(NetworkCommand::LimitTestTransit(bytes)) => swarm.transit_rate=bytes,
+                Some(NetworkCommand::AttachVoice(voice)) => swarm.attach_voice(voice),
                 Some(command @ (NetworkCommand::JoinRoom(_) | NetworkCommand::LeaveRoom)) => {
                     let next = match command {
                         NetworkCommand::JoinRoom(room) if directory::valid_room(&room) => Some(room),
@@ -1554,7 +1560,7 @@ async fn run_network_with_output(
                     });
                 }
                 if audio_player.is_none()
-                    && (music.has_track() || buffer_coordinator.is_active())
+                    && (music.has_track() || buffer_coordinator.is_active() || swarm.voice_playing())
                     && Instant::now() >= next_audio_output_retry
                 {
                     next_audio_output_retry = Instant::now() + AUDIO_OUTPUT_RETRY_INTERVAL;
@@ -2788,6 +2794,7 @@ async fn handle_swarm_event(
                 send_buffer_view(ui, ctx.buffer_coordinator, ctx.local_peer_id).await;
             }
         }
+        SwarmEvent::Behaviour(BehaviourEvent::Voice(e)) => swarm.receive_voice(e),
         SwarmEvent::Behaviour(BehaviourEvent::Media(e)) => {
             swarm.media_event(e, ctx.audio_player.as_ref())
         }
@@ -9905,6 +9912,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn circuit_handoff_and_recovery_across_a_peer_bridge() {
+        check_circuit_handoff(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn voice_circuit_handoff_and_bridge_loss() {
+        check_circuit_handoff(true).await;
+    }
+
+    async fn check_circuit_handoff(with_voice: bool) {
         let (endpoint, server) = test_relay_server().await;
         // Only the relay is a listener. Both endpoints can dial out.
         let config = |name: &str, relays, peer| BackendConfig {
@@ -9930,6 +9946,54 @@ mod tests {
             .await
             .unwrap();
         wait_for_history_text(&mut east, "over circuit").await;
+        let talk = crate::voice::Voice::detached();
+        let hear = crate::voice::Voice::detached();
+        let wait_for_voice = async || {
+            if !with_voice {
+                return;
+            }
+            while hear.received().is_some() {}
+            time::timeout(Duration::from_secs(20), async {
+                loop {
+                    if let Some(item) = hear.received() {
+                        assert_eq!(item.peer, id.to_string());
+                        break;
+                    }
+                    time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("voice did not follow the room route");
+        };
+        let mut speaking = None;
+        if with_voice {
+            for (peer, endpoint) in [(&west, &talk), (&east, &hear)] {
+                peer.commands
+                    .send(NetworkCommand::AttachVoice(endpoint.clone()))
+                    .await
+                    .unwrap();
+            }
+            time::timeout(Duration::from_secs(12), async {
+                while talk.view().room.is_none() {
+                    time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .unwrap();
+            talk.control(crate::voice::Command::Activate {
+                room: "circuit-room".into(),
+                push: false,
+            })
+            .unwrap();
+            let voice = talk.clone();
+            speaking = Some(tokio::spawn(async move {
+                while voice.live().is_some() {
+                    voice.inject(vec![0xf8, 0xff, 0xfe]);
+                    time::sleep(Duration::from_millis(80)).await;
+                }
+            }));
+            wait_for_voice().await;
+        }
         east.recv_matching(Duration::from_secs(12), |e| {
             matches!(e,UiEvent::NetworkMetrics{circuit_payload_bytes,..} if circuit_payload_bytes>0)
                 .then_some(())
@@ -9990,6 +10054,7 @@ mod tests {
             (delivered && samples >= 2).then_some(())
         })
         .await;
+        wait_for_voice().await;
         helper.task.abort();
         let _ = helper.task.await;
         // Wait for reciprocal forwarding over the seed, beyond socket setup.
@@ -10006,6 +10071,10 @@ mod tests {
             .await
             .unwrap();
         wait_for_history_text(&mut east, "back on circuit").await;
+        wait_for_voice().await;
+        if let Some(task) = speaking {
+            task.abort();
+        }
         west.task.abort();
         east.abort();
         server.abort();
@@ -10968,6 +11037,280 @@ mod tests {
         west.abort();
         east.abort();
         listener.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn voice_shares_upload_with_verified_music_and_recovers() {
+        use crate::voice::{Command, Voice};
+        let (mut west, _, addr) = listen_test_peer("alice", "music", vec![]).await;
+        let (mut east, _, _) = listen_test_peer("bob", "music", vec![addr]).await;
+        let (a, b) = (Voice::detached(), Voice::detached());
+        for (peer, v) in [(&mut west, &a), (&mut east, &b)] {
+            peer.commands
+                .send(NetworkCommand::AttachVoice(v.clone()))
+                .await
+                .unwrap();
+            wait_for_peer_count(peer, 1).await;
+        }
+        time::timeout(Duration::from_secs(20), async {
+            while ![&a, &b]
+                .iter()
+                .all(|v| v.view().speakers.iter().any(|p| p.ready))
+            {
+                time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        for v in [&a, &b] {
+            v.control(Command::Activate {
+                room: "music".into(),
+                push: false,
+            })
+            .unwrap();
+        }
+        let upload = async |limit| {
+            west.commands
+                .send(NetworkCommand::MediaUploadLimit(limit))
+                .await
+                .unwrap()
+        };
+        upload(1).await;
+        let emit = async |left: Voice, right: Voice| {
+            let mut timer = time::interval(Duration::from_millis(20));
+            timer.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+            loop {
+                timer.tick().await;
+                for v in [&left, &right] {
+                    v.inject(vec![0xf8, 0xff, 0xfe]);
+                }
+            }
+        };
+        let speaking = tokio::spawn(emit(a.clone(), b.clone()));
+        time::timeout(Duration::from_secs(6), async {
+            while !a.limited() {
+                time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        upload(80).await;
+        let file = crate::local_audio::tests::wav(60);
+        let d = import_test_audio(&mut west, &file, "music").await;
+        let client = test_media_client(&east).await;
+        for v in [&a, &b] {
+            while v.received().is_some() {}
+        }
+        let started = Instant::now();
+        time::timeout(Duration::from_secs(20), async {
+            for i in 0..5 {
+                assert!(client.fetch(&d, i, false).await.unwrap().valid(&d, i));
+            }
+        })
+        .await
+        .unwrap();
+        assert!(started.elapsed() > Duration::from_secs(2));
+        for v in [&a, &b] {
+            assert!(std::iter::from_fn(|| v.received()).count() > 5);
+        }
+        west.commands
+            .send(NetworkCommand::MediaUploadLimit(1024))
+            .await
+            .unwrap();
+        time::timeout(Duration::from_secs(12), async {
+            while a.limited() {
+                time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        speaking.abort();
+        west.abort();
+        east.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn voice_direct_loopback() {
+        check_room_voice(false, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn voice_across_foreign_bridge() {
+        check_room_voice(true, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn voice_relay_only() {
+        check_room_voice(false, true).await;
+    }
+
+    async fn check_room_voice(bridged: bool, circuit: bool) {
+        use crate::voice::{Command, Voice};
+        let mut server = None;
+        let config = |name: &str, relay, peer| BackendConfig {
+            name: name.into(),
+            topic: "music".into(),
+            listen: vec!["/memory/1".parse().unwrap()],
+            relay,
+            peer,
+            no_mdns: true,
+        };
+        let (west, owner, mut addr) = if circuit {
+            let (endpoint, task) = test_relay_server().await;
+            server = Some(task);
+            let mut west = test_network(config("west", vec![endpoint.clone()], vec![]));
+            let owner = wait_for_local_peer(&mut west).await;
+            west.recv_matching(Duration::from_secs(12),|e|matches!(e,UiEvent::Log(e) if e.code == "network.listening" && e.details["circuit"] == true).then_some(())).await;
+            let target = endpoint
+                .with(libp2p::multiaddr::Protocol::P2pCircuit)
+                .with(libp2p::multiaddr::Protocol::P2p(owner));
+            (west, owner, target)
+        } else {
+            listen_test_peer("west", "music", vec![]).await
+        };
+        let talk = Voice::detached();
+        let hear = Voice::detached();
+        let transit = Voice::detached();
+        let mut helper = None;
+        if bridged {
+            let (middle, _, next) = listen_test_peer("middle", "other", vec![addr]).await;
+            middle
+                .commands
+                .send(NetworkCommand::AttachVoice(transit.clone()))
+                .await
+                .unwrap();
+            helper = Some(middle);
+            addr = next;
+        }
+        let east = if circuit {
+            test_network(config("east", vec![], vec![addr]))
+        } else {
+            listen_test_peer("east", "music", vec![addr]).await.0
+        };
+        for (backend, endpoint) in [(&west, &talk), (&east, &hear)] {
+            backend
+                .commands
+                .send(NetworkCommand::AttachVoice(endpoint.clone()))
+                .await
+                .unwrap();
+        }
+        let ready = |v: &Voice| v.view().speakers.iter().any(|p| p.ready);
+        time::timeout(Duration::from_secs(25), async {
+            while !ready(&talk) || !ready(&hear) {
+                time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "voice setup failed {:?} {:?}",
+                talk.view().speakers,
+                hear.view().speakers
+            )
+        });
+        assert!(talk.live().is_none());
+        talk.control(Command::Activate {
+            room: "music".into(),
+            push: false,
+        })
+        .unwrap();
+        let mut encoder =
+            opus2::Encoder::new(48000, opus2::Channels::Mono, opus2::Application::Voip).unwrap();
+        let mut decoder = opus2::Decoder::new(48000, opus2::Channels::Mono).unwrap();
+        let mut delays = Vec::new();
+        for n in 0..18 {
+            let tone: [f32; 960] =
+                std::array::from_fn(|i| ((n * 960 + i) as f32 * 0.04).sin() * 0.3);
+            let mut packet = vec![0; 400];
+            let size = encoder.encode_float(&tone, &mut packet).unwrap();
+            packet.truncate(size);
+            let start = Instant::now();
+            talk.inject(packet.clone());
+            let received = time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Some(item) = hear.received() {
+                        break item;
+                    }
+                    time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(received.peer, owner.to_string());
+            assert_eq!(received.audio.data, packet);
+            let mut pcm = [0.; 960];
+            assert_eq!(
+                decoder
+                    .decode_float(&received.audio.data, &mut pcm, false)
+                    .unwrap(),
+                960
+            );
+            assert!(pcm.iter().any(|x| x.abs() > 0.001));
+            delays.push(start.elapsed());
+            time::sleep(Duration::from_millis(20)).await;
+        }
+        delays.sort();
+        eprintln!(
+            "Voice loopback, bridge={bridged}, relay={circuit}, injection-to-decode median {:?}, max {:?}",
+            delays[9], delays[17]
+        );
+        assert!(transit.received().is_none());
+        if !bridged && !circuit {
+            talk.control(Command::Test).unwrap();
+            assert!(talk.live().is_none());
+            talk.control(Command::CancelTest).unwrap();
+            assert!(talk.live().is_none());
+            talk.control(Command::Activate {
+                room: "music".into(),
+                push: false,
+            })
+            .unwrap();
+            crate::voice::simulate_playout(&talk, &hear, &owner.to_string()).await;
+        }
+        west.commands.send(NetworkCommand::LeaveRoom).await.unwrap();
+        time::timeout(Duration::from_secs(5), async {
+            while talk.live().is_some() || ready(&hear) {
+                time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(talk.view().room.is_none());
+        if !bridged && !circuit {
+            west.commands
+                .send(NetworkCommand::JoinRoom("music".into()))
+                .await
+                .unwrap();
+            time::timeout(Duration::from_secs(20), async {
+                while !ready(&hear) || !ready(&talk) {
+                    time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(talk.live().is_none());
+            talk.control(Command::Activate {
+                room: "music".into(),
+                push: false,
+            })
+            .unwrap();
+            talk.inject(vec![1, 2, 3]);
+            time::timeout(Duration::from_secs(3), async {
+                while hear.received().is_none() {
+                    time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        if let Some(s) = server {
+            s.abort();
+        }
+        if let Some(h) = helper {
+            h.abort();
+        }
+        west.abort();
+        east.abort();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

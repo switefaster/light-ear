@@ -9,6 +9,10 @@ run.
 
 | Report item | Current evidence |
 | --- | --- |
+| Mic activation and privacy | `push_to_talk_requires_a_fresh_press_after_blur_and_mute` covers generations, device changes and rooms. `private_preview_plays_three_seconds_locally_and_stays_muted` checks the meter, local playback with reverb and an empty outgoing queue. `desktop/src/voice.test.js` checks stored preferences, text entry and duplicate labels. |
+| Voice mixed with music | `overlapping_speakers_duck_once_and_mute_is_per_peer`, `ducking_is_local_and_voice_survives_empty_music` and `playout_is_bounded_drops_stale_frames_and_stops_on_mute` run the native mixer without a device. DSP tests exercise echo processing, resampling, dry detection and a reverb tail. |
+| Protected speech and routing | `voice_grants_are_room_and_recipient_bound` covers key access, modified packets and rotation. `voice_rejects_replay_old_frames_and_wrong_rooms` checks receiver admission. `voice_direct_loopback` exercises rejoining and reports simulated capture-to-playout median and p95. `voice_relay_only`, `voice_across_foreign_bridge` and `voice_circuit_handoff_and_bridge_loss` use real libp2p transports. |
+| Simultaneous music and speech under upload pressure | `voice_shares_upload_with_verified_music_and_recovers` runs two senders, checks pressure feedback, fetches verified pieces under an upload limit and checks recovery. |
 | Room audio repeatedly starts on a high-latency listener | `high_latency_pcm_increases_concurrency_and_keeps_decoder` delays a real TCP stream. `repeated_clock_updates_preserve_incomplete_decoder_and_operation` advances the clock and checks playback joins at the current position. |
 | Neither path can carry a full PCM stream | `two_one_mbps_circuits_sustain_full_quality_together` requires simultaneous verified delivery of at least 192,000 bytes/s across two shaped circuits, readiness and a successful seek. |
 | Listener cannot sustain full-quality room audio | `slow_listener_uses_signed_opus_without_restarting_the_room` constrains the supplier to 104 KiB/s for one listener. `signed_opus_segments_align_on_seek_and_never_feed_pcm_donations` checks both providers, sample alignment, signature binding and separation from PCM. |
@@ -71,6 +75,12 @@ Observed result: all commands passed. `cargo test --lib` currently runs 73
 tests.
 
 ## Still Requires Real Multi-Peer Evidence
+
+Run [Room voice](manual-smoke-test.md#room-voice) on packaged clients for
+permission prompts, device hotplug, acoustic echo quality, private playback,
+end-to-end delay, legacy helpers and seven concurrent listeners. The
+automated timing probe includes simulated capture and playout callbacks.
+It excludes real device buffering and acoustic propagation.
 
 These cannot be fully proven inside a single local compile/test run:
 

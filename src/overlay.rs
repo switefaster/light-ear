@@ -4,6 +4,12 @@ mod relay_balance;
 pub(super) mod traffic;
 #[path = "media_transfer.rs"]
 pub(super) mod transfer;
+#[path = "voice_keys.rs"]
+mod voice_keys;
+#[path = "voice_routes.rs"]
+mod voice_routes;
+#[path = "voice_stream.rs"]
+pub(super) mod voice_stream;
 use super::*;
 use crate::{
     directory::{self, Directory, Link, Page, Presence, Signed, Summary},
@@ -42,6 +48,7 @@ impl RelayReservation {
 
 pub(super) type Exchange = rr::json::Behaviour<Summary, Page>;
 pub(super) struct Network {
+    voice: voice_routes::RoomVoice,
     pub(super) media: transfer::Media,
     inner: libp2p::Swarm<Behaviour>,
     key: identity::Keypair,
@@ -138,6 +145,7 @@ impl Network {
     ) -> Self {
         let now = Instant::now();
         Self {
+            voice: Default::default(),
             media: Default::default(),
             inner,
             key,
@@ -442,6 +450,7 @@ impl Network {
         }
     }
     pub fn change_room(&mut self, room: Option<String>) {
+        self.reset_voice(room.clone());
         self.room = room;
         self.reported_unreachable.clear();
         self.room_received.clear();
@@ -1355,6 +1364,7 @@ impl Network {
             let old = self.plan.neighbors[i].clone();
             let rooms = self.plan.rooms[i].clone();
             for r in next.rooms[i].difference(&rooms) {
+                let _ = self.lane(i).subscribe(&voice_routes::topic(r));
                 let _ = self.lane(i).subscribe(&directory::room_topic(r));
             }
             for p in next.neighbors[i].difference(&old) {
@@ -1368,10 +1378,12 @@ impl Network {
                 }
             }
             for r in rooms.difference(&next.rooms[i]) {
+                self.lane(i).unsubscribe(&voice_routes::topic(r));
                 self.lane(i).unsubscribe(&directory::room_topic(r));
             }
         }
         if self.plan.trees != next.trees || self.plan.rooms != next.rooms {
+            self.voice.announce_soon(now);
             self.room_routes_changed = true;
         }
         if self.plan.neighbors != next.neighbors || self.plan.rooms != next.rooms {
@@ -1391,6 +1403,10 @@ impl Network {
         msg: gossipsub::Message,
     ) -> Option<(PeerId, WireMessage)> {
         use gossipsub::MessageAcceptance::*;
+        if let Some(room) = msg.topic.as_str().strip_prefix(voice_routes::PREFIX) {
+            self.receive_voice_control(room, i, via, id, &msg);
+            return None;
+        }
         let room = msg.topic.as_str().strip_prefix("light-ear.room.v3/")?;
         let joined = self.room.as_deref() == Some(room);
         let packet = serde_json::from_slice::<Packet>(&msg.data).ok();

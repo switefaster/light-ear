@@ -59,6 +59,7 @@ const STREAM_TRANSIENT_RETRY_BASE_MS: u64 = 750;
 const STREAM_DECODE_IDLE_SLEEP_MS: u64 = 100;
 
 pub struct AudioPlayer {
+    pub(crate) mix: Arc<crate::voice::Mix>,
     stream: PlayerOutput,
     sink: Option<Player>,
     track_id: Option<String>,
@@ -88,6 +89,15 @@ impl Drop for AudioPlayer {
     }
 }
 impl PlayerOutput {
+    fn attach_mix(&self, device_id: Option<String>) -> Arc<crate::voice::Mix> {
+        let (channels, rate) = match self {
+            Self::Device(s) => (s.config().channel_count(), s.config().sample_rate()),
+            #[cfg(test)]
+            Self::TestMixer(_) => (NonZeroU16::new(2).unwrap(), NonZeroU32::new(48000).unwrap()),
+        };
+        crate::voice::Mix::attach(self.mixer(), channels, rate, device_id)
+    }
+
     fn mixer(&self) -> &rodio::mixer::Mixer {
         match self {
             Self::Device(stream) => stream.mixer(),
@@ -327,6 +337,7 @@ impl AudioPlayer {
         event_rx: mpsc::UnboundedReceiver<AudioPlayerEvent>,
     ) -> Self {
         Self {
+            mix: stream.attach_mix(device_id.clone()),
             stream,
             sink: None,
             track_id: None,
@@ -1085,6 +1096,7 @@ impl AudioPlayer {
         }
 
         self.stream = PlayerOutput::Device(stream);
+        self.mix = self.stream.attach_mix(device_id.clone());
         self.preferred_device = device;
         self.device_watcher.reset(device_id, Instant::now());
 
@@ -1139,7 +1151,7 @@ impl AudioPlayer {
             streaming.track_id.clone(),
             streaming.duration_ms,
         );
-        let sink = Player::connect_new(self.stream.mixer());
+        let sink = Player::connect_new(&self.mix.music);
         sink.append(source);
         if playing {
             sink.play();
@@ -1205,7 +1217,7 @@ impl AudioPlayer {
 
     fn build_sink(&self, audio: DecodedAudio, position_ms: u64, playing: bool) -> Result<Player> {
         let source = PcmSource::new(audio, position_ms, Arc::clone(&self.volume));
-        let sink = Player::connect_new(self.stream.mixer());
+        let sink = Player::connect_new(&self.mix.music);
         sink.append(source);
 
         if playing {
@@ -1224,6 +1236,7 @@ impl AudioPlayer {
             self.event_tx.clone(),
         )?;
         self.stream = PlayerOutput::Device(stream);
+        self.mix = self.stream.attach_mix(device_id.clone());
         self.device_watcher.reset(device_id, Instant::now());
         Ok(())
     }
@@ -1245,12 +1258,12 @@ impl Default for OutputSettings {
 
 #[derive(serde::Serialize)]
 pub struct OutputDevice {
-    id: String,
-    name: String,
-    is_default: bool,
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) is_default: bool,
 }
 
-fn output_device_label(description: &cpal::DeviceDescription) -> String {
+pub(crate) fn output_device_label(description: &cpal::DeviceDescription) -> String {
     // WASAPI puts the Windows Sound friendly name on the first extended line.
     // ALSA uses its first line for the endpoint and subsequent lines for the port.
     let mut lines = description
@@ -1276,7 +1289,7 @@ fn output_device_label(description: &cpal::DeviceDescription) -> String {
     }
 }
 
-fn distinguish_output_devices(devices: &mut [OutputDevice]) {
+pub(crate) fn distinguish_output_devices(devices: &mut [OutputDevice]) {
     devices.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
     let original_names: HashSet<_> = devices.iter().map(|d| d.name.clone()).collect();
     for group in devices.chunk_by_mut(|a, b| a.name == b.name) {
@@ -1331,20 +1344,10 @@ impl std::fmt::Debug for OutputMixer {
 /// Run on a blocking worker. Reuse the active device on systems that only
 /// allow one stream, but never send a disconnected device's test elsewhere.
 pub fn test_output_device(device: Option<&str>, active: Option<OutputMixer>) -> Result<()> {
-    if let Some(output) = active {
-        let current = match device {
-            Some(id) => {
-                anyhow::ensure!(
-                    find_device(id).is_some(),
-                    "Selected output device is no longer connected"
-                );
-                output.device_id.as_deref() == Some(id)
-            }
-            None => output.device_id == default_output_device_id(),
-        };
-        if current {
-            return play_test_sound(&output.mixer);
-        }
+    if let Some(output) = active
+        && output_matches(device, output.device_id.as_deref())?
+    {
+        return play_test_sound(&output.mixer);
     }
 
     // Settings is available before the network and playback engine start.
@@ -1357,6 +1360,19 @@ pub fn test_output_device(device: Option<&str>, active: Option<OutputMixer>) -> 
         "Audio output failed during the test"
     );
     Ok(())
+}
+
+pub(crate) fn output_matches(device: Option<&str>, active: Option<&str>) -> Result<bool> {
+    match device {
+        Some(id) => {
+            anyhow::ensure!(
+                find_device(id).is_some(),
+                "Selected output device is no longer connected"
+            );
+            Ok(active == Some(id))
+        }
+        None => Ok(active == default_output_device_id().as_deref()),
+    }
 }
 
 fn play_test_sound(mixer: &rodio::mixer::Mixer) -> Result<()> {
@@ -1387,7 +1403,7 @@ fn start_test_sound(mixer: &rodio::mixer::Mixer) -> Player {
     test
 }
 
-fn open_output(
+pub(crate) fn open_output(
     preferred: Option<&str>,
     allow_missing: bool,
     event_tx: mpsc::UnboundedSender<AudioPlayerEvent>,

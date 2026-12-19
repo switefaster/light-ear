@@ -393,6 +393,57 @@ reports the first decoded samples, then local progress at 150 ms intervals.
 Readiness, a full window before sleep, joining playback and EOF also report
 their actual coverage. These local updates are independent of gossip timing.
 
+## Room voice
+
+`src/voice.rs` owns a local endpoint shared by the desktop and swarm. A room
+change always clears transmission, queued packets, peer settings and keys.
+The UI stores only preferences. Native focus loss cancels push-to-talk even
+if the WebView misses key-up. Every activation has a generation. A stale
+permission result, encoder completion or queued write cannot restart a mic.
+
+`src/voice/input.rs` matches CPAL input ids against the input list and checks
+that the opened device is still selected. Only a live mic or an explicit
+test opens capture. A test replaces live capture, closes input before local
+playback, and never enters the encoder. The clip exists only in memory.
+Use the selected output for tests, including when a saved device goes missing.
+The listener runs independently of the capture worker and permission prompts.
+
+`src/voice/dsp.rs` mixes song and voice at the device. Speech controls a
+single smoothed music gain downstream of the music volume and shared PCM.
+The final render supplies mono reference audio to optional Sonora AEC3.
+Capture runs echo cancellation in 10 ms blocks, detects speech before
+optional reverb and encodes 20 ms mono Opus at 48 kHz. Each incoming speaker
+has a decoder and a four-frame playout queue with one frame of initial slack.
+Muted speakers and private tests do not trigger ducking. Replacing the device
+replaces the mixer and the echo reference. Recent incoming audio qualifies
+for output recovery even with an empty queue.
+
+`src/voice_routes.rs` subscribes to `light-ear.voice.v1/<room>` alongside
+each gossip tree. Strictly signed announcements identify compatible paths,
+current keys, music pressure and recently heard sequences. The directory
+continues to carry discovery only. `src/voice_keys.rs` wraps a fresh sender key
+for each current signed member using HPKE with X25519, HKDF-SHA256 and
+ChaCha20-Poly1305. Reissue grants on observed membership or identity changes.
+Each encrypted frame authenticates room, sender, ephemeral public key, epoch,
+sequence and timestamp. The sender signs the header and ciphertext so a
+forwarder can check origin without a decryption key. Routes and timing are
+visible to helpers. Public rooms admit new listeners.
+
+`src/voice_stream.rs` negotiates `/light-ear/voice/1` on existing connections.
+Branches follow the reverse path of signed announcements over reciprocal
+room edges. Forwarders check member and lease freshness, reject stale or
+replayed packets and spend the shared transit allowance. A branch sends
+one copy. Bounded writers skip old or canceled work. Delivery feedback
+allows a sender to try the alternate tree and protects active circuits
+during handoff. An older helper may only support chat and music.
+
+The local upload budget accounts for outgoing frame copies. Reserve credit
+ahead of speculative pieces and limit sustained voice when foreground pieces
+are waiting. A draining music buffer, receiver pressure or local congestion
+reduces the encoder rate from 32 to 14 kbit/s. Recover gradually after
+pressure clears. Voice never supplies verified music throughput, buffer
+readiness, shared playback samples or votes.
+
 ## Frontend Contract
 
 The frontend talks to Rust through stable Tauri commands:

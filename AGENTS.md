@@ -29,6 +29,11 @@ connections when direct addresses become usable so relay traffic stays bounded.
   `--identity-file`. Never replace a damaged key or restore the one-byte seed.
 - `src-tauri/src/main.rs`: Tauri command bridge into the Rust backend.
 - `desktop/src/main.jsx`: React/Vite desktop UI.
+- `desktop/src/Voice.jsx` and `src/voice.rs` own local room voice controls,
+  capture and listening. `src/voice/input.rs` selects CPAL inputs and
+  `src/voice/dsp.rs` mixes speech and music at the output.
+- `src/voice_routes.rs`, `src/voice_keys.rs` and `src/voice_stream.rs` handle
+  signed gossip announcements, member key grants and bounded voice streams.
 - `app-icon.png`: original desktop artwork. Generate icons with
   `cargo tauri icon app-icon.png --output .tmp/app-icons`. Copy the desktop
   formats into `src-tauri/icons/` and the 128 px PNG to `desktop/public/light-ear.png`.
@@ -49,6 +54,8 @@ Run the narrowest relevant check first, then broaden if the change crosses
 boundaries:
 
 - `cargo test --lib`
+- `cargo test --lib --locked voice -- --nocapture` uses synthetic input and
+  real loopback routes, including relay handoff and upload pressure.
 - `cargo check`
 - `cargo check --bin light-ear-relay`
 - `cargo test --locked --bin light-ear-relay` for identity creation, permissions,
@@ -148,6 +155,17 @@ Keep their real libp2p transports and run the full suite with both decoder confi
   platform. Keep these actions behind the two dedicated commands.
 - Volume is a local playback setting. It should not enter room votes or shared
   playback wire state, and changing it should not rebuild the audio sink.
+- Enter every room with the microphone off. Keep listening independent of
+  music. Invalidate capture and queued sends on mute, input loss, room change
+  and shutdown. Push-to-talk requires focus and a fresh press. Keep private
+  mic tests out of transmission, logs, files, and speech-triggered ducking.
+  Echo cancellation precedes speech detection and sender-controlled reverb.
+  Apply listening volume and ducking downstream of shared music samples.
+- Send voice control only on signed room gossip trees. Restrict payloads to
+  reciprocal leased routes. Rotate grants with signed membership and never
+  give foreign helpers a decryption key. Charge each outgoing branch against
+  the upload and applicable helper limits. Bundle `docs/licenses/VOICE-NOTICE.txt`
+  alongside the Opus notice.
 - Bilibili/audio streaming prepare runs off the main swarm event loop. Range
   download and Symphonia decode events must be checked by session id, operation
   id, and track id before they affect playback or buffer quorum.

@@ -55,15 +55,20 @@ jobs:
             patchelf \
             wget
 
-      - name: Verify bundled Opus tools and notices
+      - name: Verify audio build tools and bundled notices
         shell: bash
         run: |
           cmake --version
           test -s docs/licenses/OPUS-NOTICE.txt
           grep -q 'licenses/OPUS-NOTICE.txt' src-tauri/tauri.conf.json
+          test -s docs/licenses/VOICE-NOTICE.txt
+          grep -q 'licenses/VOICE-NOTICE.txt' src-tauri/tauri.conf.json
 
       - name: Install frontend dependencies
         run: npm ci
+
+      - name: Test desktop controls
+        run: node --test desktop/src/*.test.js
 
       - name: Build frontend
         run: npm run build

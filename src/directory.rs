@@ -48,6 +48,10 @@ fn signing_bytes(record: &Presence) -> Vec<u8> {
     bytes
 }
 impl Signed {
+    pub(crate) fn public_key(&self) -> Option<identity::PublicKey> {
+        identity::PublicKey::try_decode_protobuf(&self.key).ok()
+    }
+
     pub fn new(mut record: Presence, key: &identity::Keypair) -> Self {
         // Only sanitize our own records. Preserve signed bytes from older
         // peers on verification and forwarding.

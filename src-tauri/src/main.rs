@@ -29,6 +29,7 @@ use tokio::sync::{Mutex, mpsc};
 
 #[derive(Default)]
 struct BackendState {
+    voice: light_ear::voice::Voice,
     commands: Mutex<Option<mpsc::Sender<NetworkCommand>>>,
     output_test: Mutex<()>,
     closing: AtomicBool,
@@ -175,6 +176,9 @@ async fn start_backend(
         .window();
 
     let (command_tx, command_rx) = mpsc::channel(64);
+    command_tx
+        .try_send(NetworkCommand::AttachVoice(state.voice.clone()))
+        .map_err(|_| "Voice controls could not be connected.")?;
     let (event_tx, mut event_rx) = mpsc::channel(256);
     let (stopped, finished) = tokio::sync::oneshot::channel();
     *state.stopped.lock().await = Some(finished);
@@ -358,6 +362,35 @@ async fn seek(state: State<'_, BackendState>, seconds: u64) -> Result<(), String
 #[tauri::command]
 async fn set_volume(state: State<'_, BackendState>, percent: u8) -> Result<(), String> {
     send_command(&state, NetworkCommand::SetVolume(percent)).await
+}
+
+#[tauri::command]
+async fn list_input_devices() -> Result<Vec<light_ear::player::OutputDevice>, String> {
+    tauri::async_runtime::spawn_blocking(light_ear::voice::list_input_devices)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| "Cannot list microphones. Check your system audio settings.".to_owned())
+}
+
+#[tauri::command]
+fn voice_status(state: State<'_, BackendState>) -> light_ear::voice::View {
+    state.voice.view()
+}
+
+#[tauri::command]
+fn voice_control(
+    window: tauri::WebviewWindow,
+    state: State<'_, BackendState>,
+    action: light_ear::voice::Command,
+) -> Result<light_ear::voice::View, String> {
+    use light_ear::voice::Command;
+    if matches!(action, Command::Activate { .. } | Command::Test)
+        && (state.closing.load(Ordering::Acquire) || !window.is_focused().unwrap_or(false))
+    {
+        return Err("Focus light-ear to start the microphone.".into());
+    }
+    state.voice.control(action)
 }
 
 #[tauri::command]
@@ -895,6 +928,9 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .on_window_event(|window, event| {
+            if window.label() == "main" && matches!(event, WindowEvent::Focused(false)) {
+                window.state::<BackendState>().voice.blur();
+            }
             if window.label() == "main" && matches!(event, WindowEvent::Focused(true)) {
                 taskbar::on_focus(window);
             }
@@ -904,6 +940,7 @@ fn main() {
             };
             let app = window.app_handle().clone();
             let state = app.state::<BackendState>();
+            state.voice.change_room(None);
             if state.closing.swap(true, Ordering::SeqCst) {
                 return;
             }
@@ -933,6 +970,9 @@ fn main() {
             resume,
             seek,
             set_volume,
+            list_input_devices,
+            voice_status,
+            voice_control,
             list_output_devices,
             set_output_device,
             test_output_device,

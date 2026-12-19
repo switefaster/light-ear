@@ -54,6 +54,52 @@ whether its connection shows `direct`, `relay`, or `direct+relay`.
   status, treat that peer as not ready; room messages no longer use direct
   fallback.
 
+## Room voice
+
+Use packaged Windows, macOS and Linux clients. Use separate rooms or
+headphones for the first two listeners, then repeat with speakers. Use
+consenting testers and a disposable test phrase. Record observations and
+timings only.
+
+1. Before connecting, choose both devices in **Settings → Audio & voice**.
+   **Test mic** should show a moving meter for three seconds and play one
+   private clip on the selected output. Cancel during recording and playback.
+   Close Settings during a permission prompt, then grant permission. Check
+   the microphone indicator stays off. Deny access and disconnect each
+   selected device in turn. Expect a local warning and no fallback test.
+2. Join with an empty queue. Check that both mics are off, then toggle one
+   live. Verify clear audio at the listener without opening the listener's
+   mic. Switch headphones and change the system default during speech.
+   Unplug the live input. Reconnecting it must require fresh activation.
+3. Choose push-to-talk. Hold the toolbar button, drag away and release.
+   Try **V**, key repeat, switching apps while held, typing in chat, paste
+   shortcuts and IME composition. Verify that switching back requires a
+   new press. Leave while speaking and rejoin. Expect **Mic off** or **Hold V**.
+4. During a call, use **Mute & test**. The other listener should hear neither
+   the test phrase nor playback. Change Settings sections halfway through
+   and repeat to completion. Stay muted in both cases. Verify the journal
+   and export contain no clip, device identifiers, test phrase or key material.
+5. With three people, give two speakers the same name. Verify that their
+   short IDs distinguish them, mute one and adjust the other. Change master
+   voice volume. Check that other listeners and music volume are unaffected.
+   Toggle reverb at the sender and listen for the same effect at both peers.
+6. Play music, pause, seek, buffer, skip and drain the queue during a call.
+   Enable ducking at one device. Test local speech, two overlapping speakers,
+   a muted speaker, reverb tails and silence. Check for a single smooth dip
+   and a return to the latest volume after changing it during speech.
+7. Compare echo cancellation off and on with a loudspeaker. Check for
+   returned music, remote voice, false ducking and intelligible simultaneous
+   speech at the other end. Repeat after switching outputs.
+8. Force a relay circuit, promote to direct links through a peer in another
+   room, then disconnect the bridge. Check speech in each direction and
+   confirm the helper hears nothing. Repeat with a legacy helper. Expect a
+   compatible alternate path or a waiting status in the mixer. Check that
+   chat, queue edits, music and votes still work.
+9. Repeat the seven-person scenario below with two simultaneous speakers.
+   Constrain one upload, then restore it. Record any gaps, delayed bursts,
+   duplicate speech, music stalls and recovery time. Report real device
+   latency separately from generated loopback audio.
+
 ## Chat And History
 
 1. Peer A sends three chat messages quickly.
@@ -315,7 +361,7 @@ Run `cargo test --lib --locked three_relays_move_verified_pieces_off_a_congested
 - Use **Open log folder** before exporting. Check that this launch already has JSONL records. Restart and verify the launch ID changes. **Export this launch** should include diagnostic records hidden by the current filter and only the selected launch.
 - Queue a track with punctuation such as `A & B / Live: Encore? #2`. Verify the title is searchable in Settings and preserved in the exported messages and track fields. Local import paths and provider URLs should stay private.
 - Play a 44.1 kHz track through its final sample, then vote to skip the next track. Compare the leader and follower journals by session and track reference. Check the room and local positions, decoded end and declared duration on the first track. A small gap after the final sample should finish without a decoder restart. Only the second track should have a `playback.skipped` entry with a vote reference.
-- With two speaker outputs connected, compare their labels in **Settings → Audio output** with the system sound settings. Check that the two outputs are distinguishable and the system-default option names the correct one.
+- With two speaker outputs connected, compare their labels in **Settings → Audio & voice** with the system sound settings. Check that the two outputs are distinguishable and the system-default option names the correct one.
 - Before connecting, select each output and choose **Test sound**. Listen for two rising notes on that device only. Repeat while a room track is paused and while it is playing. Check that the music keeps its volume and playback state, other listeners hear no test sound, and refreshing after unplugging the saved device disables the test.
 - Switch the playback device during a track. Verify local position and volume are preserved, other listeners continue, and the choice survives restarting the client. Disconnect the chosen device and verify the system default takes over.
 - Scroll over a node in the topology diagram. The node under the pointer should stay in place as the diagram scales. Fit network should restore the overview.

@@ -1,9 +1,10 @@
 import React, { useEffect, useRef, useState } from "react";
 import { ArrowLeftRight, Headphones, LogOut, RefreshCw, ScrollText, Settings, Volume2, X } from "lucide-react";
 import { deliveryLabel } from "./topology.js";
+import { VoiceInput } from "./Voice.jsx";
 
 const sections = [
-  { id: "audio", name: "Audio output", icon: Headphones },
+  { id: "audio", name: "Audio & voice", icon: Headphones },
   { id: "transfer", name: "Media transfer", icon: ArrowLeftRight },
   { id: "logs", name: "Status log", icon: ScrollText },
 ];
@@ -89,7 +90,7 @@ function AudioSettings({ invoke, running }) {
   const busy = loading || saving || testing;
   const system = devices.find(d => d.is_default);
   const missing = selected && !loading && !devices.some(d => d.id === selected);
-  return <div className="settings-pane">
+  return <div className="settings-pane audio-pane">
     <label className="field" htmlFor="output-device">Playback device</label>
     <div className="settings-control-row">
       <select id="output-device" value={selected} onChange={e => select(e.target.value)} disabled={busy}>
@@ -107,6 +108,7 @@ function AudioSettings({ invoke, running }) {
     <p className="setting-note">{missing ? "Playback uses the system default. Reconnect the saved device and refresh the list to test it." :
       selected ? "If this device disconnects, playback follows the system default." : "Playback follows changes to your system’s default output."}</p>
     {error && <p role="alert" className="setting-error">{error}</p>}
+    <VoiceInput invoke={invoke} output={selected} outputBusy={busy} outputMissing={missing} />
   </div>;
 }
 

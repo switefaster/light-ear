@@ -392,7 +392,8 @@ impl Network {
         self.media.access.extra.values().any(|e| e.peer == p)
     }
     pub(in crate::backend) fn hold_circuit(&self, p: PeerId) -> bool {
-        self.media.access.extra.values().any(|e| e.peer == p)
+        self.voice_circuit_busy(p)
+            || self.media.access.extra.values().any(|e| e.peer == p)
             || self.routes.get(&p).is_some_and(|links| {
                 links.iter().any(|(&id, (direct, _))| {
                     !direct

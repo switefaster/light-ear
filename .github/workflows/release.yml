@@ -50,6 +50,7 @@ jobs:
           files: |
             docs/licenses/FDK-AAC-NOTICE.txt
             docs/licenses/OPUS-NOTICE.txt
+            docs/licenses/VOICE-NOTICE.txt
           fail_on_unmatched_files: true
           draft: true
           prerelease: ${{ contains(github.ref_name, '-') }}
@@ -102,12 +103,14 @@ jobs:
             patchelf \
             wget
 
-      - name: Verify bundled Opus tools and notices
+      - name: Verify audio build tools and bundled notices
         shell: bash
         run: |
           cmake --version
           test -s docs/licenses/OPUS-NOTICE.txt
           grep -q 'licenses/OPUS-NOTICE.txt' src-tauri/tauri.conf.json
+          test -s docs/licenses/VOICE-NOTICE.txt
+          grep -q 'licenses/VOICE-NOTICE.txt' src-tauri/tauri.conf.json
 
       - name: Install frontend dependencies
         run: npm ci
