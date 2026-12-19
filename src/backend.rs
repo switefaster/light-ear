@@ -10108,13 +10108,40 @@ mod tests {
         check_online_handoff(true).await;
     }
 
+    async fn wait_for_handoff_routes(peer: &mut TestBackend, name: &str, others: [PeerId; 2]) {
+        // PeerCount only reflects signed directory entries. Queue and playback
+        // messages need a usable gossip tree, including the return path for
+        // readiness reports. Check the same fresh probes used for routing.
+        let others = others.map(|id| id.to_string());
+        let mut count = 0;
+        peer.recv_matching(Duration::from_secs(30), |event| {
+            match event {
+                UiEvent::PeerCount(n) => count = n,
+                UiEvent::NetworkMetrics { confirmation_neighbors, worst_receiver_p95_ms, .. } => {
+                    let ready = (0..2).any(|lane| {
+                        worst_receiver_p95_ms[lane].is_some()
+                            && others.iter().all(|id| confirmation_neighbors[lane].contains_key(id))
+                    });
+                    if count == others.len() && ready {
+                        return Some(());
+                    }
+                    eprintln!("{name} awaiting handoff setup: {count} peers, tree delays {worst_receiver_p95_ms:?}, confirmations {confirmation_neighbors:?}");
+                }
+                _ => {}
+            }
+            None
+        }).await;
+    }
+
     async fn check_online_handoff(during_prepare: bool) {
         let (mut owner, first, address) = listen_test_peer("owner", "music", vec![]).await;
         let (mut a, a_id, a_addr) = listen_test_peer("a", "music", vec![address.clone()]).await;
         let (mut b, b_id, _) = listen_test_peer("b", "music", vec![address, a_addr]).await;
-        for peer in [&mut owner, &mut a, &mut b] {
-            wait_for_peer_count(peer, 2).await;
-        }
+        tokio::join!(
+            wait_for_handoff_routes(&mut owner, "owner", [a_id, b_id]),
+            wait_for_handoff_routes(&mut a, "a", [first, b_id]),
+            wait_for_handoff_routes(&mut b, "b", [first, a_id]),
+        );
         let mut song = track("online", 180_000);
         // Leave the requester's opening HTTP request pending until it exits.
         let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -10132,22 +10159,36 @@ mod tests {
             .await
             .unwrap();
         let timeout = Duration::from_secs(15);
-        for peer in [&mut a, &mut b] {
+        let await_start = async |peer: &mut TestBackend, name: &str| {
             peer.recv_matching(timeout, |e| match e {
-                UiEvent::PlaybackBuffer(Some(v)) if during_prepare && v.eligible_peers == 3 => {
-                    Some(())
+                UiEvent::PlaybackBuffer(Some(v)) => {
+                    eprintln!(
+                        "{name} preparing: {}/{} ready, {} failed",
+                        v.ready, v.eligible_peers, v.failed
+                    );
+                    (during_prepare && v.title == "online" && v.eligible_peers == 3)
+                        .then_some(v.session_id)
                 }
                 UiEvent::Playback(Some(v))
                     if !during_prepare
                         && v.title == "online"
                         && v.leader_peer_id == first.to_string() =>
                 {
-                    Some(())
+                    Some(v.session_id)
+                }
+                UiEvent::Log(e)
+                    if e.code.starts_with("playback.") || e.code.starts_with("sync.queue") =>
+                {
+                    eprintln!("{name} awaiting initial playback: {e:?}");
+                    None
                 }
                 _ => None,
             })
-            .await;
-        }
+            .await
+        };
+        let (session, other_session) =
+            tokio::join!(await_start(&mut a, "a"), await_start(&mut b, "b"));
+        assert_eq!(session, other_session);
         if during_prepare {
             owner.task.abort();
         } else {
@@ -10170,6 +10211,7 @@ mod tests {
                 UiEvent::Playback(Some(v))
                     if v.title == "online" && v.leader_peer_id == successor =>
                 {
+                    assert_eq!(v.session_id, session, "takeover restarted the song");
                     Some(())
                 }
                 UiEvent::Log(e) if e.code == "playback.quorum_failed" => panic!("{e:?}"),
